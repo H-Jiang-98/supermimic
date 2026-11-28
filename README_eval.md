@@ -25,7 +25,7 @@ EIT v7 支持 mean-direct、mean-residual、belief-direct 和 belief-residual。
 
 正频率场景每条轨迹采用固定频率和随机初相，0 Hz 全程无包。各方法共享每个 clip/seed 的初始扰动、本体噪声、航向相位与标准化噪声，每帧读数使用该控制器自己轨迹的实际 yaw。每个有效包在本体更新之后、选动作之前融合一次。GT 的状态扰动使用独立随机流。
 
-主报告在 `artifacts/eit-validation/tracking-v8/full/nominal/`。每档各方法覆盖 640 个场景，全套共 8,320 条实际闭环轨迹。`tracking.csv` 与 `tracking-by-frequency.png` 展示局部 MPJPE、高度、roll、pitch、机体系速度和全局根位置六项误差，表中另列 SR、CR、平均 Cost、最差 10% Cost。误差按实际执行帧计算，包含失败步；成功率和代价按轨迹等权。`paired.csv` 给出方法间及相对各自 0 Hz 的配对差值，区间使用 2,000 次整 clip bootstrap。`episodes.csv` 每条实际轨迹一行。逐帧 NPZ、断点清单和运行时间保存在各频率子目录。
+主报告在 `artifacts/eit-validation/tracking-v8/full/nominal/`。每档各方法覆盖 640 个场景，全套共 8,320 条实际闭环轨迹。`tracking.csv` 与 `tracking-by-frequency.png` 展示局部 MPJPE、高度、roll、pitch、机体系速度和全局根位置六项误差，以及整片成功率 SR 和完成率 CR 随航向频率的变化。图中阴影为 95% 区间，表中另列平均 Cost 和最差 10% Cost。误差按实际执行帧计算，包含失败步；成功率和代价按轨迹等权。`paired.csv` 给出方法间及相对各自 0 Hz 的配对差值，区间使用 2,000 次整 clip bootstrap。`episodes.csv` 每条实际轨迹一行。逐帧 NPZ、断点清单和运行时间保存在各频率子目录。
 
 `--pilot` 在独立目录测试 walk 与 fall/get-up 各最多 32 步，报告会核对实际融合掩码及配对噪声；短程完成率只反映该前缀。可用 `run --heading-hz 2` 单独运行一档，四档完成后运行 `report` 汇总。默认每批最多 2,560 个环境，使用 `--num-envs` 调整。续跑请沿用同一容量。
 

@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 
 from supermimic.validation.config import atomic_json
-from supermimic.validation.nominal import FRAME_COLUMNS
 from supermimic.validation.nominal_plots import axes_style, figure, finish
 from supermimic.validation.nominal_report import (
   bootstrap_weights,
@@ -122,23 +121,25 @@ def frequency_report(folder):
       tracking=rows,
     ),
   )
-  fig = figure((13, 7))
-  for ax, column, title in zip(
-    fig.subplots(2, 3).flat,
-    FRAME_COLUMNS[:-1],
-    (
-      "Local MPJPE (cm)",
-      "Height error (cm)",
-      "Roll error (°)",
-      "Pitch error (°)",
-      "Body velocity error (m/s)",
-      "Global root position error (cm)",
-    ),
-    strict=True,
-  ):
-    for mode in base["routes"]:
+  plot_frequency_tracking(folder, rows, freqs, base["routes"])
+  print(f"{len(episodes)} unique episodes: {folder / 'tracking.csv'}", flush=True)
+
+
+def plot_frequency_tracking(folder, rows, freqs, modes):
+  metrics = (
+    ("mpjpe_cm_mean", "Local MPJPE (cm)"),
+    ("height_cm_mean", "Height error (cm)"),
+    ("roll_deg_mean", "Roll error (°)"),
+    ("sr_pct", "Success rate (SR, %)"),
+    ("pitch_deg_mean", "Pitch error (°)"),
+    ("body_velocity_m_s_mean", "Body velocity error (m/s)"),
+    ("root_position_cm_mean", "Global root position error (cm)"),
+    ("cr_pct", "Completion ratio (CR, %)"),
+  )
+  fig = figure((15, 7))
+  for ax, (k, title) in zip(fig.subplots(2, 4).flat, metrics, strict=True):
+    for mode in modes:
       values = [r for r in rows if r["mode"] == mode]
-      k = column + "_mean"
       (line,) = ax.plot(freqs, [r[k] for r in values], marker="o", label=mode)
       ax.fill_between(
         freqs,
@@ -149,6 +150,8 @@ def frequency_report(folder):
       )
     ax.set(title=title, xticks=freqs, xlabel="Heading frequency (Hz)")
     axes_style(ax, "y")
-  fig.axes[0].legend(fontsize=8)
+  handles, labels = fig.axes[0].get_legend_handles_labels()
+  fig.legend(
+    handles, labels, loc="outside upper center", ncols=len(labels), frameon=False
+  )
   finish(fig, folder / "tracking-by-frequency.png")
-  print(f"{len(episodes)} unique episodes: {folder / 'tracking.csv'}", flush=True)
