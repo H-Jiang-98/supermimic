@@ -2,7 +2,7 @@
 
 [训练入口](../README_eit.md) · [配置](../train_eit_v8.toml)
 
-v8 覆盖真实采集、replay、模型拟合和策略训练。`policy_version = "v8"` 显式选择新契约；v7 配置和网络保持可用。评估适配器暂不接受 v8 checkpoint，评估接入留到后续阶段。
+v8 覆盖真实采集、replay、模型拟合和策略训练。`policy_version = "v8"` 显式选择新契约；v7 配置和网络保持可用。v8 的固定航向频率闭环 tracking 使用专用入口 [评估协议](../README_eval.md#eit-v8-航向频率与-tracking-performance)。
 
 在 `train_eit_v8.toml` 中设置环境、数据和输出路径，然后运行：
 

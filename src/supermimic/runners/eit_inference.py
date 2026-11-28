@@ -43,14 +43,14 @@ def load_hashed_checkpoint(path: Path, device):
     return torch.load(stream, map_location=device, weights_only=True), digest
 
 
-def evaluation_config(saved: dict) -> SuperMimicRunnerCfg:
+def evaluation_config(saved: dict, *, v8_tracking=False) -> SuperMimicRunnerCfg:
   """Decode a complete EIT checkpoint without importing training state."""
   validate_eit_checkpoint_contract(saved, for_inference=True)
   cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
   if cfg.estimator_inputs is None or cfg.process_noise is None:
     raise ValueError("EIT evaluation requires estimator inputs and process noise")
-  if cfg.estimator_inputs.v8:
-    raise ValueError("EIT v8 evaluation integration is not yet supported")
+  if cfg.estimator_inputs.v8 and not v8_tracking:
+    raise ValueError("Use eval_eit_tracking_v8 for v8 tracking evaluation")
   cfg.estimator_inputs = replace(cfg.estimator_inputs, mode="eval")
   cfg.policy.noise = 0.0
   cfg.wandb_run_path = None

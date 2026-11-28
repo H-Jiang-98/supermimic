@@ -44,13 +44,15 @@ class Scenario:
     return output / "episodes" / self.mode / self.clip / f"{self.seed}.npz"
 
 
-def read_settings(path):
+def read_settings(path, *, routes=ROUTES):
   path = Path(path).resolve()
   with path.open("rb") as stream:
     cfg = tomllib.load(stream)
   checkpoints = {key: path.parent / p for key, p in cfg["checkpoints"].items()}
-  if set(checkpoints) != {actor for actor, _ in ROUTES.values()}:
-    raise ValueError("Expected prop_kp, gt, mean and belief checkpoint paths")
+  if set(checkpoints) != {actor for actor, _ in routes.values()}:
+    raise ValueError(
+      f"Expected checkpoint paths for {sorted({r[0] for r in routes.values()})}"
+    )
   study = cfg["study"]
   clips = [path.parent / p for p in study["motion_files"]]
   seeds = study["seeds"]

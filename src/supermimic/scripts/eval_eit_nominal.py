@@ -34,7 +34,18 @@ def episode_ready(output, manifest, scenario, planned, record, audit):
     return False
   if audit:
     try:
-      read_controls(scenario.path(output / "controls"), track[1])
+      path = scenario.path(output / "controls")
+      read_controls(path, track[1])
+      if "heading_hz" in manifest:
+        import numpy as np
+
+        with np.load(path, allow_pickle=False) as data:
+          if (
+            "heading_applied" not in data
+            or data["heading_applied"].dtype != np.bool_
+            or data["heading_applied"].shape != (len(track[1]),)
+          ):
+            return False
     except ValueError:
       return False
   if record and scenario.mode == MODE:
@@ -93,7 +104,12 @@ def run(args, paths, manifest, saved, device, capacity, output):
   # MuJoCo pools contact candidates across worlds. Different seeds of a
   # single clip can hit the floor together, particularly in sequential runs.
   largest_cohort = max(max(Counter(s.clip for s in batch).values()) for batch in full)
-  runtime = NominalRuntime(
+  runtime_type = NominalRuntime
+  if "heading_hz" in manifest:
+    from supermimic.validation.tracking_v8 import TrackingV8Runtime
+
+    runtime_type = TrackingV8Runtime
+  runtime = runtime_type(
     paths, manifest, saved, device, slots, largest_cohort, not args.no_compile
   )
   initialization = perf_counter() - started
@@ -112,9 +128,10 @@ def run(args, paths, manifest, saved, device, capacity, output):
 
     save_posterior(output, manifest, scenario, status, frames, dt, fields)
 
-  def audit(scenario, actions, noise):
+  def audit(scenario, actions, noise, **extras):
     atomic_npz(
       scenario.path(output / "controls"),
+      **extras,
       actions=actions,
       noise=noise,
       tracking_sha256=audit_digests.pop(scenario),

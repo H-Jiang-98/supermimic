@@ -1,0 +1,203 @@
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+
+from supermimic.scripts.eval_eit_tracking_v8 import FREQUENCIES, frequency_manifest
+from supermimic.validation.config import atomic_json, digest
+from supermimic.validation.nominal import FRAME_COLUMNS, save_episode, scenario_groups
+from supermimic.validation.tracking_v8 import ROUTES, HeadingObservations
+from supermimic.validation.tracking_v8_report import frequency_report
+from tests.test_estimator_belief_filter import _fixture
+
+
+def test_heading_frequency_noise_and_batch_pairing():
+  scenarios = [("motion-a", 1), ("motion-b", 2)]
+  reference = HeadingObservations(scenarios, 201, 5, 0.02, "cpu")
+  for hz in FREQUENCIES:
+    short = HeadingObservations(scenarios[::-1], 101, hz, 0.02, "cpu")
+    torch.testing.assert_close(short.noise.flip(1), reference.noise[:101])
+    torch.testing.assert_close(short.gt_noise.flip(1), reference.gt_noise[:101])
+    assert (short.valid[:100].sum(0) == int(2 * hz)).all()
+    if hz > 0:
+      hits = torch.where(short.valid[:, 0])[0]
+      assert (hits.diff() == round(50 / hz)).all()
+  phases = HeadingObservations([("motion", s) for s in range(100)], 1, 5, 0.02, "cpu")
+  assert phases.valid.any() and not phases.valid.all()
+
+
+def test_packet_correction_updates_only_receiving_live_rows():
+  estimator, prior, _, _ = _fixture(batch=3, dtype=torch.float64)
+  packets = HeadingObservations([("motion", 1), ("motion", 2)], 1, 5, 0.02, "cpu")
+  packets.valid[0] = torch.tensor([True, False])
+  applied = torch.zeros(3, dtype=torch.bool)
+  with patch.object(
+    estimator, "correct_heading", wraps=estimator.correct_heading
+  ) as correct:
+    result, bad = packets.correct(
+      estimator,
+      prior,
+      applied.clone(),
+      prior.mean,
+      torch.tensor([True, True, False]),
+      0,
+      torch.tensor([0, 1, 0]),
+      0.05,
+      applied,
+    )
+  correct.assert_called_once()
+  assert applied.tolist() == [True, False, False] and not bad.any()
+  torch.testing.assert_close(result.covariance_sqrt[1:], prior.covariance_sqrt[1:])
+  assert not torch.equal(result.covariance_sqrt[0], prior.covariance_sqrt[0])
+
+
+def test_frequency_report_reuses_gt_and_requires_complete_study(tmp_path):
+  import csv
+
+  base = dict(
+    frequencies=FREQUENCIES,
+    routes=ROUTES,
+    pilot=False,
+    seeds=[1, 2],
+    motions=[dict(name="clip", steps=3)],
+    bootstrap_seed=1,
+    bootstrap_samples=20,
+  )
+  base["identity"] = digest(base)
+  atomic_json(tmp_path / "manifest.json", base)
+  for hz in FREQUENCIES:
+    manifest = frequency_manifest(base, hz)
+    assert ("GT" in manifest["routes"]) == (hz == 0)
+    dest = tmp_path / f"{hz:g}Hz"
+    atomic_json(dest / "manifest.json", manifest)
+    for group in scenario_groups(manifest):
+      for s in group:
+        save_episode(
+          s.path(dest),
+          manifest["identity"],
+          "success",
+          3,
+          np.ones((3, len(FRAME_COLUMNS)), dtype=np.float32),
+          [],
+        )
+  frequency_report(tmp_path)
+  with (tmp_path / "tracking.csv").open() as f:
+    rows = list(csv.DictReader(f))
+  assert len(rows) == 16
+  assert all(r["trajectory_source_hz"] == "0" for r in rows if r["mode"] == "GT")
+  assert len((tmp_path / "episodes.csv").read_text().splitlines()) == 27
+  s.path(dest).unlink()
+  with pytest.raises(ValueError, match="Incomplete study"):
+    frequency_report(tmp_path)
+
+
+def test_four_routes_use_their_own_state_and_gt_actor_condition():
+  from dataclasses import replace
+  from types import SimpleNamespace
+
+  from supermimic.estimator_inputs import (
+    EITInputConfig,
+    ReferenceWindow,
+    perturb_gt_state,
+  )
+  from supermimic.local_control import LocalReference, root_tracking_error
+  from supermimic.validation.tracking_v8 import TrackingV8Runtime
+
+  _, belief, _, _ = _fixture(batch=4, dtype=torch.float64)
+  truth = replace(belief.mean, position=belief.mean.position + 1.0)
+  sensor = torch.zeros(4, 93, dtype=torch.float64)
+  ref = ReferenceWindow(
+    joint_pos=truth.joint_pos[:, None],
+    joint_vel=truth.joint_vel[:, None],
+    rotation=truth.rotation[:, None],
+    position=truth.position[:, None],
+    velocity=truth.world_velocity[:, None],
+    local=LocalReference(
+      sensor.new_zeros(4, 730), sensor.new_zeros(4, 68), truth.joint_pos
+    ),
+  )
+  runner = object.__new__(TrackingV8Runtime)
+  runner.inputs = {
+    name: EITInputConfig(group=name, policy_version="v8", mode="eval")
+    for name in ("gt", "mean", "belief")
+  }
+  runner.gt_frame_config = replace(runner.inputs["gt"], mode="train")
+  runner.gt_noise = sensor.new_full((1, 1, 9), 0.2)
+  runner.encoding = None
+  runner.wms = {
+    "mean": SimpleNamespace(
+      representation=SimpleNamespace(reference_window=lambda *a: ref)
+    )
+  }
+  runner.cmd = SimpleNamespace(time_steps=None, reference_alignment=None)
+  runner.motion = None
+  mean = belief.index(slice(1, 3))
+  mean.mean.position[1] += 3.0
+  modes = {mode: slice(i, i + 1) for i, mode in enumerate(ROUTES)}
+  frame, goal, condition = runner.actor_inputs(
+    sensor,
+    truth,
+    modes,
+    [("mean", slice(1, 3)), ("belief", slice(3, 4))],
+    {"mean": mean, "belief": belief.index(slice(3, 4))},
+    np.ones(4, dtype=bool),
+    torch.zeros(4, dtype=torch.long),
+    0,
+  )
+  gt = perturb_gt_state(
+    truth.index(slice(0, 1)), runner.gt_noise[0], runner.gt_frame_config
+  )
+  estimated = root_tracking_error(
+    belief.mean, truth.rotation, truth.position, truth.world_velocity
+  )
+  native = root_tracking_error(
+    gt, truth.rotation[:1], truth.position[:1], truth.world_velocity[:1]
+  )
+  torch.testing.assert_close(frame[:, :93], sensor)
+  torch.testing.assert_close(frame[0, 93:], native[0])
+  torch.testing.assert_close(frame[1:, 93:], estimated[1:])
+  torch.testing.assert_close(goal, ref.local.goal)
+  assert (
+    condition[:3, :45].count_nonzero() == 0 and condition[3, :45].count_nonzero() > 0
+  )
+  torch.testing.assert_close(condition[:, -29:], truth.joint_pos)
+
+
+@pytest.mark.parametrize(
+  ("condition", "prior", "sensor"),
+  [(None, 1, 1), ("prior-2", 2, 1), ("sensor-4", 1, 4)],
+)
+def test_cli_default_and_opt_in_noise_scans(
+  monkeypatch, tmp_path, condition, prior, sensor
+):
+  import sys
+
+  from supermimic.scripts import eval_eit_tracking_v8 as cli
+
+  motion = tmp_path / "motion.npz"
+  np.savez(motion, joint_pos=np.zeros((40, 29)))
+  monkeypatch.setattr(
+    cli,
+    "read_settings",
+    lambda *a, **kw: ({}, [motion], [2718], tmp_path, {"device": "cpu", "num_envs": 8}),
+  )
+  monkeypatch.setattr(
+    cli, "load_checkpoints", lambda *a: ({}, {}, {"heading_std": 0.05})
+  )
+  manifests = []
+  monkeypatch.setattr(
+    cli, "run", lambda args, clips, manifest, *a: manifests.append(manifest)
+  )
+  monkeypatch.setattr(cli, "frequency_report", lambda folder: None)
+  args = ["eval_eit_tracking_v8", "run"]
+  if condition:
+    args.extend(["--condition", condition])
+  monkeypatch.setattr(sys, "argv", args)
+  cli.main()
+  assert [m["heading_hz"] for m in manifests] == list(FREQUENCIES)
+  assert all(
+    (m["kappa_b"], m["kappa_o"], m["heading_std"]) == (prior, sensor, 0.05)
+    for m in manifests
+  )
+  assert {p.name for p in (tmp_path / "full").iterdir()} == {condition or "nominal"}

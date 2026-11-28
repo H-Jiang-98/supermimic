@@ -1,0 +1,171 @@
+"""Evaluate v8 residual policies on paired, fixed-frequency heading observations."""
+
+import argparse
+from dataclasses import asdict
+from pathlib import Path
+
+from filelock import FileLock
+
+from supermimic.runners.eit_inference import evaluation_config, load_hashed_checkpoint
+from supermimic.scripts.eval_eit_nominal import run
+from supermimic.validation.config import atomic_json, digest
+from supermimic.validation.nominal import manifest_for, read_settings
+from supermimic.validation.nominal_report import load_manifest
+from supermimic.validation.sweep_protocol import CONDITIONS
+from supermimic.validation.tracking_v8 import ROUTES
+from supermimic.validation.tracking_v8_report import frequency_report
+
+FREQUENCIES = (0, 0.5, 2, 5)
+PILOT = ("walk1_subject1.npz", "fallAndGetUp1_subject1.npz")
+
+
+def load_checkpoints(paths, device):
+  saved, fingerprints = {}, {}
+  shared = None
+  for key, path in paths.items():
+    state, sha = load_hashed_checkpoint(path, device)
+    cfg = evaluation_config(state, v8_tracking=True)
+    inp = cfg.estimator_inputs
+    if not (inp and inp.v8 and inp.residual_actor and inp.group == key):
+      raise ValueError(f"{path}: expected v8 {key} residual checkpoint")
+    identity = (
+      state["training_seed"],
+      state["collected_steps"],
+      cfg.initial_prior,
+      inp.measurement_noise,
+      cfg.heading_std,
+      cfg.history_length,
+    )
+    if shared is not None and identity != shared:
+      raise ValueError("Checkpoints differ in training seed, budget, prior or sensing")
+    shared = identity
+    saved[key] = state
+    fingerprints[key] = dict(
+      sha256=sha, training_seed=identity[0], collected_steps=identity[1]
+    )
+  if shared is None:
+    raise ValueError("Expected GT, Mean and Belief checkpoints")
+  _, _, prior, measurement, heading_std, _ = shared
+  gt = saved["gt"]["runner_config"]["estimator_inputs"]
+  noise = dict(
+    initial_prior=asdict(prior),
+    measurement_noise=asdict(measurement),
+    heading_std=heading_std,
+    gt_pose_std=gt["gt_pose_std"],
+    gt_velocity_std=gt["gt_velocity_std"],
+  )
+  return saved, fingerprints, noise
+
+
+def frequency_manifest(base, hz):
+  manifest: dict = dict(
+    base,
+    heading_hz=hz,
+    routes={mode: route for mode, route in ROUTES.items() if hz == 0 or mode != "GT"},
+    study_identity=base["identity"],
+  )
+  manifest.pop("identity")
+  manifest["identity"] = digest(manifest)
+  return manifest
+
+
+def freeze(folder, manifest):
+  folder.mkdir(parents=True, exist_ok=True)
+  path = folder / "manifest.json"
+  if (
+    path.exists()
+    and load_manifest(folder, allow_pending=True)["identity"] != manifest["identity"]
+  ):
+    raise ValueError(f"Different tracking study already exists in {folder}")
+  atomic_json(path, manifest)
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("command", choices=("run", "report"), nargs="?", default="run")
+  parser.add_argument("--config", type=Path, default=Path("eval_eit_tracking_v8.toml"))
+  parser.add_argument("--output", type=Path)
+  parser.add_argument(
+    "--condition", choices=("nominal", *CONDITIONS), default="nominal"
+  )
+  parser.add_argument(
+    "--heading-hz",
+    type=float,
+    choices=FREQUENCIES,
+    help="Run one frequency shard. Use report after all four are complete.",
+  )
+  parser.add_argument("--pilot", action="store_true")
+  parser.add_argument("--dry-run", action="store_true")
+  parser.add_argument("--device")
+  parser.add_argument("--num-envs", type=int)
+  parser.add_argument("--no-compile", action="store_true")
+  args = parser.parse_args()
+  paths, clips, seeds, output, execution = read_settings(args.config, routes=ROUTES)
+  folder = (
+    (args.output or output) / ("pilot" if args.pilot else "full") / args.condition
+  )
+  if args.command == "report":
+    frequency_report(folder)
+    return
+  saved, checkpoints, noise = load_checkpoints(
+    paths, "cpu" if args.dry_run else args.device or execution["device"]
+  )
+  if args.pilot:
+    clips = [p for p in clips if p.name in PILOT]
+    if len(clips) != len(PILOT):
+      raise ValueError("Pilot requires both reference clips")
+    seeds = seeds[:1]
+  base = manifest_for(clips, seeds, checkpoints)
+  kb, ko = CONDITIONS.get(args.condition, (1, 1))
+  base.update(
+    protocol="eit_v8_heading_tracking_v1",
+    routes=ROUTES,
+    frequencies=FREQUENCIES,
+    pilot=args.pilot,
+    kappa_b=kb,
+    kappa_o=ko,
+    **noise,
+  )
+  if args.pilot:
+    for motion in base["motions"]:
+      motion["steps"] = min(32, motion["steps"])
+  del base["identity"]
+  base["identity"] = digest(base)
+  frequencies = (
+    FREQUENCIES
+    if args.heading_hz is None
+    else [next(f for f in FREQUENCIES if f == args.heading_hz)]
+  )
+  args.layout, args.record_belief_posterior, args.audit_controls = (
+    "mixed",
+    False,
+    args.pilot,
+  )
+  capacity = execution["num_envs"] if args.num_envs is None else args.num_envs
+  if capacity < 1:
+    parser.error("--num-envs must be positive")
+  if not args.dry_run:
+    folder.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(folder / ".manifest.lock")):
+      freeze(folder, base)
+  for hz in frequencies:
+    manifest = frequency_manifest(base, hz)
+    dest = folder / f"{hz:g}Hz"
+    print(
+      f"{hz:g} Hz: {len(clips)} clips × {len(seeds)} seeds × {len(manifest['routes'])} methods",
+      flush=True,
+    )
+    if args.dry_run:
+      continue
+    dest.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(dest / ".study.lock"), timeout=0):
+      freeze(dest, manifest)
+      run(
+        args, clips, manifest, saved, args.device or execution["device"], capacity, dest
+      )
+  if not args.dry_run and args.heading_hz is None:
+    frequency_report(folder)
+
+
+if __name__ == "__main__":
+  main()

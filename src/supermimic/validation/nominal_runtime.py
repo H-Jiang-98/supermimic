@@ -66,11 +66,15 @@ def contiguous_groups(rows, key):
 
 
 class NominalRuntime:
+  routes = ROUTES
+  v8_tracking = False
+
   @torch.no_grad()
   def __init__(
     self, paths, manifest, saved, device, capacity, largest_cohort, compile_filter=True
   ):
     self.cfg = cfg = StudyConfig(device=device, num_envs=capacity, evaluation_seed=0)
+    self.manifest = manifest
     self.device = device
     self.motions = {m["name"]: m for m in manifest["motions"]}
     env_cfg, failures = make_env_config(cfg, paths[0])
@@ -104,7 +108,7 @@ class NominalRuntime:
     kappa_o = manifest.get("kappa_o", 1)
     self.use_graph = device.startswith("cuda")
     for key, checkpoint in saved.items():
-      cfg_model = evaluation_config(checkpoint)
+      cfg_model = evaluation_config(checkpoint, v8_tracking=self.v8_tracking)
       assert cfg_model.estimator_inputs is not None
       wm, actor = load_evaluation_models(self.env, cfg_model, checkpoint, device)
       self.actors[key], self.wms[key] = actor, wm
@@ -145,7 +149,7 @@ class NominalRuntime:
       raise RuntimeError("Nominal actor inference must run without a gradient graph")
     slices = dict(filters)
     for mode in modes.keys() - self.checked_modes:
-      key, estimator = ROUTES[mode]
+      key, estimator = self.routes[mode]
       i = modes[mode].start
       row = slice(i, i + 1)
       inputs = self.inputs[key]
@@ -161,9 +165,14 @@ class NominalRuntime:
         )
         .index(row)
       )
-      goal, condition = local_actor_features(
-        inputs, truth.index(row), posterior, reference, self.context[row]
-      )
+      if inputs.v8:
+        from supermimic.estimator_inputs import v8_actor_features
+
+        goal, condition = v8_actor_features(self.inputs[key], posterior, reference)
+      else:
+        goal, condition = local_actor_features(
+          inputs, truth.index(row), posterior, reference, self.context[row]
+        )
       expected = self.actors[key].forward_with_aux(
         build_actor_obs_td({"motion": goal}, history[row], task_uncertainty=condition)
       )[0]
@@ -225,13 +234,38 @@ class NominalRuntime:
         self.warmup_s += perf_counter() - started
       return BeliefState(mean, covariance_sqrt=factor), bad
 
+  def actor_inputs(
+    self, sensor, current, modes, filters, beliefs, live, noise_ids, frame
+  ):
+    n = len(sensor)
+    times = self.cmd.time_steps[:n]
+    ref = motion_reference(self.motion, times, self.motion.last_frame(times))
+    y = torch.zeros_like(ref.y)
+    covariance = y.new_zeros(n, VECH_DIM)
+    if "GT-Oracle" in modes:
+      sl = modes["GT-Oracle"]
+      y[sl] = local_state(current.index(sl))
+    for key, sl in filters:
+      if not live[sl].any():
+        continue
+      y[sl] = local_state(beliefs[key].mean)
+      if key == "belief":
+        covariance[sl] = local_covariance_features(
+          beliefs[key].mean, beliefs[key].covariance_sqrt
+        )
+    error = y - ref.y
+    if "Prop.+KP" in modes:
+      error[modes["Prop.+KP"]] = 0
+    condition = torch.cat((y, error, self.context[:n], covariance, ref.next_joint), -1)
+    return sensor, ref.goal, condition
+
   @torch.inference_mode()
   def run(self, batch, persist, persist_posterior=None, audit=None):
-    order = list(ROUTES)
+    order = list(self.routes)
     rows = sorted(batch, key=lambda s: order.index(s.mode))
     n, cap = len(rows), self.cfg.num_envs
-    actors = list(contiguous_groups(rows, lambda s: ROUTES[s.mode][0]))
-    filters = list(contiguous_groups(rows, lambda s: ROUTES[s.mode][1]))
+    actors = list(contiguous_groups(rows, lambda s: self.routes[s.mode][0]))
+    filters = list(contiguous_groups(rows, lambda s: self.routes[s.mode][1]))
     modes = dict(contiguous_groups(rows, lambda s: s.mode))
     obs, truth = self.reset(rows)
     parked = self.raw.sim.data.qpos.clone()
@@ -262,6 +296,18 @@ class NominalRuntime:
       self.measurement,
       self.device,
     )
+    heading = applied_heading = None
+    if self.v8_tracking:
+      from supermimic.validation.tracking_v8 import HeadingObservations
+
+      heading = HeadingObservations(
+        unique, max(plans), self.manifest["heading_hz"], self.raw.step_dt, self.device
+      )
+      self.gt_noise = heading.gt_noise
+      if audit is not None:
+        applied_heading = torch.zeros(
+          max(plans), n, dtype=torch.bool, device=self.device
+        )
     std = self.measurement.standard_deviations(
       29, device=self.device, dtype=truth.position.dtype
     )
@@ -301,11 +347,6 @@ class NominalRuntime:
         torch.isfinite(obs["full_state"][:n]).all(-1) & torch.isfinite(sensor).all(-1)
       )
       sensor = torch.nan_to_num(sensor)
-      history = (
-        sensor[:, None].repeat(1, self.history_length, 1)
-        if history is None
-        else torch.cat((history[:, 1:], sensor[:, None]), 1)
-      )
       for key, sl in filters:
         capture = recorder is not None and key == "belief"
         if not live[sl].any() and not capture:
@@ -318,6 +359,18 @@ class NominalRuntime:
           sensor[sl, :64],
           std,
         )
+        if heading is not None and self.manifest["heading_hz"] > 0:
+          result, filter_bad = heading.correct(
+            self.filters[key],
+            result,
+            filter_bad,
+            current.index(sl),
+            active[sl] & ~bad[sl],
+            frame,
+            noise_ids[sl],
+            self.manifest["heading_std"],
+            None if applied_heading is None else applied_heading[frame, sl],
+          )
         bad[sl] |= filter_bad
         if recorder is not None and key == "belief":
           # Inactive rows on their first tick after termination still carry the
@@ -326,26 +379,13 @@ class NominalRuntime:
           sample = posterior_sample(current.index(sl), result)
           recorder.append(sample.masked_fill(bad[sl, None], float("nan")))
         beliefs[key] = isolate_belief(active[sl] & ~bad[sl], result, priors[key])
-      times = self.cmd.time_steps[:n]
-      ref = motion_reference(self.motion, times, self.motion.last_frame(times))
-      y = torch.zeros_like(ref.y)
-      covariance = y.new_zeros(n, VECH_DIM)
-      if "GT-Oracle" in modes:
-        sl = modes["GT-Oracle"]
-        y[sl] = local_state(current.index(sl))
-      for key, sl in filters:
-        if not live[sl].any():
-          continue
-        y[sl] = local_state(beliefs[key].mean)
-        if key == "belief":
-          covariance[sl] = local_covariance_features(
-            beliefs[key].mean, beliefs[key].covariance_sqrt
-          )
-      error = y - ref.y
-      if "Prop.+KP" in modes:
-        error[modes["Prop.+KP"]] = 0
-      condition = torch.cat(
-        (y, error, self.context[:n], covariance, ref.next_joint), -1
+      frame_obs, goal, condition = self.actor_inputs(
+        sensor, current, modes, filters, beliefs, live, noise_ids, frame
+      )
+      history = (
+        frame_obs[:, None].repeat(1, self.history_length, 1)
+        if history is None
+        else torch.cat((history[:, 1:], frame_obs[:, None]), 1)
       )
       actions = sensor.new_zeros(cap, 29)
       for key, sl in actors:
@@ -353,7 +393,7 @@ class NominalRuntime:
           continue
         actor = self.actors[key]
         actions[sl] = actor.decode_goal(
-          actor.encode_goal(ref.goal[sl]), history[sl], condition[sl]
+          actor.encode_goal(goal[sl]), history[sl], condition[sl]
         )[0]
       if frame == 0:
         self.check_first_actions(modes, filters, beliefs, current, history, actions)
@@ -443,5 +483,13 @@ class NominalRuntime:
     if audit is not None:
       controls = np.stack(audit_actions, axis=1)
       for i, count in enumerate(counts[:n].tolist()):
-        audit(rows[i], controls[i, :count], noise[:count, noise_ids[i]].cpu().numpy())
+        extras = {}
+        if applied_heading is not None:
+          extras["heading_applied"] = applied_heading[:count, i].cpu().numpy()
+        audit(
+          rows[i],
+          controls[i, :count],
+          noise[:count, noise_ids[i]].cpu().numpy(),
+          **extras,
+        )
     return int(counts.sum()), errors, write_s

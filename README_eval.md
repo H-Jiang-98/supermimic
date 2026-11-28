@@ -5,6 +5,32 @@
 
 EIT v7 支持 mean-direct、mean-residual、belief-direct 和 belief-residual。完整片段评测通过 `eval_eit_v7.toml` 选择 checkpoint；每条轨迹同时生成 tracking 和在线 odometry 两套结果。[训练与评测入口](README_eit.md)
 
+## EIT v8 航向频率与 tracking performance
+
+`eval_eit_tracking_v8.toml` 指定同一训练 seed 和步数的 GT、Mean、Belief residual checkpoint。默认从相同参考首帧开始，在 40 个 clip 和 16 个配对 seed 上分别测试 0、0.5、2、5 Hz 的绝对航向。物理参数、终止条件和动作后计分与 nominal tracking 一致。
+
+```bash
+.venv/bin/python -m supermimic.scripts.eval_eit_tracking_v8 --dry-run
+.venv/bin/python -m supermimic.scripts.eval_eit_tracking_v8 run --pilot
+.venv/bin/python -m supermimic.scripts.eval_eit_tracking_v8 run
+.venv/bin/python -m supermimic.scripts.eval_eit_tracking_v8 report
+```
+
+| 方法 | 策略与跟踪误差输入 |
+|---|---|
+| GT | GT actor，使用 checkpoint 规定的逐帧扰动真值。每个场景运行一次，四档复用此轨迹。 |
+| GT-Estimated | 冻结同一 GT actor，历史各帧改用该轨迹的 Mean 滤波后验，保留 GT actor 的 normalizer。 |
+| Mean-in-Loop | Mean actor 和自身滤波后验。 |
+| Belief-in-Loop | Belief actor 和自身滤波后验，FiLM 使用投影到当前跟踪误差空间的协方差。 |
+
+正频率场景每条轨迹采用固定频率和随机初相，0 Hz 全程无包。各方法共享每个 clip/seed 的初始扰动、本体噪声、航向相位与标准化噪声，每帧读数使用该控制器自己轨迹的实际 yaw。每个有效包在本体更新之后、选动作之前融合一次。GT 的状态扰动使用独立随机流。
+
+主报告在 `artifacts/eit-validation/tracking-v8/full/nominal/`。每档各方法覆盖 640 个场景，全套共 8,320 条实际闭环轨迹。`tracking.csv` 与 `tracking-by-frequency.png` 展示局部 MPJPE、高度、roll、pitch、机体系速度和全局根位置六项误差，表中另列 SR、CR、平均 Cost、最差 10% Cost。误差按实际执行帧计算，包含失败步；成功率和代价按轨迹等权。`paired.csv` 给出方法间及相对各自 0 Hz 的配对差值，区间使用 2,000 次整 clip bootstrap。`episodes.csv` 每条实际轨迹一行。逐帧 NPZ、断点清单和运行时间保存在各频率子目录。
+
+`--pilot` 在独立目录测试 walk 与 fall/get-up 各最多 32 步，报告会核对实际融合掩码及配对噪声；短程完成率只反映该前缀。可用 `run --heading-hz 2` 单独运行一档，四档完成后运行 `report` 汇总。默认每批最多 2,560 个环境，使用 `--num-envs` 调整。续跑请沿用同一容量。
+
+噪声扫描需要显式指定 `--condition prior-2|prior-4|sensor-2|sensor-4`。每个条件单独跑四档，使用独立结果目录。prior 倍率作用于先验均值扰动和协方差平方根，sensor 倍率仅作用于本体噪声和滤波器本体测量标准差。各条件使用 checkpoint 的航向标准差及 GT 状态扰动。
+
 ## 50k Belief Input 不确定性扫描
 
 50k 配置固定四个 `step-50000` 快照（内部 `collected_steps=50001`）、40 个完整 clip 和 16 个配对噪声 seed。离线报告由两批 nominal 原始轨迹重建。输出根目录为 `artifacts/eit-validation/uncertainty-50001`。[配置与归档身份](eval_eit_sweep_50k.toml)
