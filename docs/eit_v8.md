@@ -4,7 +4,7 @@
 
 v8 覆盖真实采集、replay、模型拟合和策略训练。`policy_version = "v8"` 显式选择新契约；v7 配置和网络保持可用。v8 的固定航向频率闭环 tracking 使用专用入口 [评估协议](../README_eval.md#eit-v8-航向频率与-tracking-performance)。
 
-在 `train_eit_v8.toml` 中设置环境、数据和输出路径，然后运行：
+在 `train_eit_v8.toml` 中设置环境、数据和输出路径，从当前工作树根目录运行以下命令。根目录的 `supermimic` 符号链接指向本工作树的 `src/supermimic`，共享虚拟环境时也会加载本工作树的 launcher 和 worker。
 
 ```bash
 .venv/bin/python -m supermimic.scripts.launch_eit --config train_eit_v8.toml --dry-run
@@ -144,7 +144,15 @@ episode 开头不足五帧时，重复完整首帧。例如 `t=0` 的历史为 `
 
 ## 训练、恢复与执行
 
-沿用按 episode 划分的世界模型训练/验证：均值头使用多步预测损失，过程噪声头使用一步局部残差高斯 NLL。策略更新固定 world model 参数，保留动作经过动力学、滤波均值、平方根 covariance 和 FiLM 的梯度。
+世界模型按 episode 划分训练和验证。均值头使用多步预测损失。v8 的每个 `[[methods.mean]]` 或 `[[methods.belief]]` 表可指定独立的 `lambda_NLL`、GPU、seed 和动作模式。同一 seed 的任务共享初始化。显式指定 λ 的输出名包含权重，例如 `seed2027/belief-residual-lambda-0.1/`。省略 λ 的单表沿用原先的相邻转移采样预算与输出目录。
+
+设 N 为 `cov_num_windows`，H 为 `cov_horizon`。显式设置 λ 的每个 fitting group 执行一次 covariance Adam 更新。λ=0 时，训练独立采样 N×H 个相邻转移，只计算 `Loss/process_nll`。λ>0 时，训练抽取 N 个同一 episode 内的 H 步连续窗口，每窗读取 H+1 帧，从首帧已融合观测的缓存 posterior 开始。完整 70 维滤波依次使用已执行的动作、本体观测和有效 heading；每步在校正后计算 9 维根部姿态、位置和速度 NLL。一步过程 NLL 用同一窗口中的真值转移。优化目标为 `NLL_step70 + λ × (70/9) × NLL_post9`，两项均按转移平均。日志中的 `Loss/posterior_rpv9_nll` 保留原始 9 维分数。
+
+`cov_microbatch_size` 控制同时反传的完整窗口数。默认 N=32、H=16、microbatch=1。在线验证通过 `["wm validation"]` 的 `cov_validation_windows` 和 `cov_validation_horizon` 单独设置预算，沿用对应 λ 组的采样规则。`Model/` 与 `ModelValidation/` 分别记录训练和验证指标。策略更新固定 world model 参数，保留动作经过动力学、滤波均值、平方根 covariance 和 FiLM 的梯度。
+
+采样器按不同帧长各枚举一次起点，同时划分训练和验证 episode。每批先抽取全部索引，随后按 microbatch 读取帧并展开起点的平方根因子，所有分块按实际样本数加权。训练数据就绪即可更新模型和策略。某个验证项缺少合法样本时，其可用数和抽样数记为 0，本次日志省略该项损失。正 λ 的两项 covariance NLL 共用同一批验证窗口。
+
+生成航向包时检查真实姿态和观测，融合前再检查当前估计姿态。各路径共用水平投影长度平方阈值 `1.1920929e-7`。投影低于或等于阈值、旋转或观测非有限时，跳过该行本帧的航向校正，本体校正和窗口内的 9 维 NLL 继续计算。日志 `Collection/heading_packets_skipped` 和 `Collection/heading_corrections_skipped` 分别统计记录区间内因观测生成和在线融合而跳过的次数。正 λ 的 `Model/heading_corrections_skipped` 和 `ModelValidation/heading_corrections_skipped` 统计对应批次回放中跳过的已有航向包。
 
 保留 v7 的批量 motion encoder、编译热点、microbatch 梯度累积及完整 actor–critic CUDA Graph replay。GT rollout 噪声在 microbatch 划分之前一次采样，作为 `PreparedRollout` 的张量输入复制到图的固定存储；图内不抽随机数或进行主机校验。数值状态在设备端累计，更新结束时统一检查。
 
@@ -152,9 +160,11 @@ checkpoint 契约分别为 `eit_training_v8`、`eit_tracking_history_v8`、`eit_
 
 ## 验证
 
+2026-11-28 在 NVIDIA RPBZZZ6 上用 v8 TOML 的 belief/residual、λ=1 和 seed 2027 完成 42 个物理步的短测。2048 环境、策略 horizon 32、covariance 每组 32 窗 × 16 步、microbatch=1。第 5 次 covariance 更新时 policy graph 已捕获。更新前 PyTorch allocated 为 23.023 GiB，该更新峰值为 23.267 GiB，新增峰值约 250 MiB，reserved 峰值为 71.479 GiB。测量覆盖 covariance 前向、反向和 Adam 更新。更长的 replay 历史与不同批大小可能改变显存记录。
+
 ```bash
 WANDB_MODE=disabled .venv/bin/python -m pytest \
-  tests/test_estimator_v8.py tests/test_estimator_heading.py \
+  tests/test_estimator_v8.py tests/test_estimator_heading.py tests/test_estimator_covariance_windows.py \
   tests/test_estimator_eit_graph.py tests/test_estimator_eit_compile.py \
   tests/test_estimator_v8_cuda.py -q
 ```

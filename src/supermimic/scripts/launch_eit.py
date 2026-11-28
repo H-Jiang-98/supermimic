@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import glob
+import math
 import os
 import shlex
 import tomllib
@@ -35,6 +36,8 @@ def _training_args(settings: dict) -> list[str]:
   # Scheduling and output identity belong to the launcher. The worker's
   # argparse parser validates the training options, including network widths.
   reserved = {
+    "lambda_NLL",
+    "lambda_nll",
     "group",
     "residual_actor",
     "seed",
@@ -112,6 +115,8 @@ def worker_command(config: dict, environment: Path, motion: Path) -> list[str]:
     "validation_stride": 2,
     "validation_batch_size": 1,
     "cov_validation_pairs": 1,
+    "cov_validation_windows": 1,
+    "cov_validation_horizon": 1,
   }
   if validation.keys() - limits.keys():
     raise ValueError(
@@ -156,7 +161,15 @@ def plan(config: dict, base: Path):
   train = defaultdict(list)
   seed_jobs = {}
   baseline_for_seed = {}
-  for group, method in methods.items():
+  jobs = [
+    (group, method)
+    for group, entries in methods.items()
+    for method in (entries if isinstance(entries, list) else [entries])
+  ]
+  if any(isinstance(entries, list) and not entries for entries in methods.values()):
+    raise ValueError("Empty method variant list")
+  destinations = set()
+  for group, method in jobs:
     if not isinstance(method, dict):
       raise ValueError(f"Expected table for methods.{group}")
     residuals = method.get("residual_actor", True)
@@ -171,7 +184,19 @@ def plan(config: dict, base: Path):
       raise ValueError(
         "residual_actor must be a boolean or a list of distinct booleans"
       )
-    if set(method) - {"residual_actor"} != {"gpus", "seeds"}:
+    weight = method.get("lambda_NLL")
+    suffix = ""
+    if weight is not None:
+      if config["training"].get("policy_version") != "v8" or group not in (
+        "mean",
+        "belief",
+      ):
+        raise ValueError("lambda_NLL variants require v8 mean or belief")
+      if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+        raise ValueError("lambda_NLL must be finite and nonnegative")
+      weight = float(weight) or 0.0
+      suffix = "-lambda-" + str(weight).removesuffix(".0")
+    if set(method) - {"residual_actor", "lambda_NLL"} != {"gpus", "seeds"}:
       raise ValueError(f"[methods.{group}] requires gpus and seeds")
     gpus = _indices(method["gpus"], f"methods.{group}.gpus")
     seeds = _indices(method["seeds"], f"methods.{group}.seeds")
@@ -184,16 +209,22 @@ def plan(config: dict, base: Path):
         baseline_for_seed.setdefault(seed, group)
       for residual in residuals:
         variant = f"{group}-{'residual' if residual else 'direct'}"
+        variant += suffix
+        destination = output / f"seed{seed}" / variant
+        if destination in destinations:
+          raise ValueError(f"Duplicate EIT run: {destination}")
+        destinations.add(destination)
         train[gpu].append(
           [
             *args,
+            *([] if weight is None else [f"--lambda-nll={weight}"]),
             "--group",
             group,
             *(["--residual-actor"] if residual else []),
             "--run-name",
             f"eit-{variant}-seed{seed}",
             "--output",
-            str(output / f"seed{seed}" / variant),
+            str(destination),
           ]
         )
   for seed, (gpu, args) in seed_jobs.items():

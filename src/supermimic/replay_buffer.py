@@ -503,22 +503,26 @@ class ReplayBuffer:
     return self._sealed_round().window_starts(window_frames, episode_ids)[0]
 
   def model_fit_starts(
-    self, train_ids, valid_ids, window_frames: int
+    self, train_ids, valid_ids, window_frames: int, *, cov_horizons=None
   ) -> tuple[torch.Tensor, ...]:
-    """Build both episode splits' mean windows and covariance pairs from one index."""
+    """Enumerate each frame width once, splitting its starts by episode group."""
     if type(window_frames) is not int or window_frames < 2:
       raise ValueError("A model window needs at least two frames")
     if self.num_transitions < 2:
       empty = torch.empty((0, 2), device=self.device, dtype=torch.long)
       return empty, empty, empty, empty
     index = self._sealed_round()
-    pairs = index.window_starts(2, train_ids, valid_ids)
-    windows = (
-      pairs
-      if window_frames == 2
-      else index.window_starts(window_frames, train_ids, valid_ids)
+    train_frames, valid_frames = (
+      (2, 2) if cov_horizons is None else (h + 1 for h in cov_horizons)
     )
-    return windows + pairs
+    starts = {
+      width: index.window_starts(width, train_ids, valid_ids)
+      for width in dict.fromkeys((window_frames, train_frames, valid_frames))
+    }
+    train, valid = starts[train_frames][0], starts[valid_frames][1]
+    if cov_horizons is not None:
+      train, valid = self._posterior_anchors(train), self._posterior_anchors(valid)
+    return *starts[window_frames], train, valid
 
   def model_windows(self, starts: torch.Tensor, window_frames: int) -> TensorDict:
     """Gather model inputs using starts from the current sealed replay."""
@@ -526,6 +530,47 @@ class ReplayBuffer:
     offsets = torch.arange(window_frames, device=self.device)
     storage = self._storage.select("state", "action", "sim_ctx")
     return storage[rows[:, None], (slots[:, None] + offsets) % self.buffer_size]
+
+  def covariance_window_starts(self, episode_ids, horizon):
+    """Consecutive windows on sealed replay, anchored at an actual cached posterior."""
+    return self._posterior_anchors(self.model_window_starts(episode_ids, horizon + 1))
+
+  def _posterior_anchors(self, starts):
+    cache = self.posterior_cache
+    if cache is None:
+      raise ValueError("Covariance window fitting requires a posterior cache")
+    if cache.stride > 1:
+      starts = starts[cache.frame_sequences[starts[:, 1]] % cache.stride == 0]
+    return starts
+
+  def window_heading_mask(self, starts, horizon):
+    """Only the H successor packet flags are needed to plan a whole sampled batch."""
+    rows, slots = starts.unbind(1)
+    steps = torch.arange(1, horizon + 1, device=slots.device)
+    return self._storage["heading_valid"][
+      rows[:, None], (slots[:, None] + steps) % self.buffer_size
+    ]
+
+  @torch.no_grad()
+  def covariance_windows(self, starts, horizon):
+    cache = self.posterior_cache
+    if cache is None:
+      raise ValueError("Covariance window fitting requires a posterior cache")
+    rows, slots = starts.unbind(1)
+    pslots = (cache.frame_sequences[slots] // cache.stride) % cache.capacity
+    frames = self._storage.select(
+      "state", "action", "sim_ctx", "actor_obs", "heading", "heading_valid"
+    )[
+      rows[:, None],
+      (slots[:, None] + torch.arange(horizon + 1, device=slots.device))
+      % self.buffer_size,
+    ]
+    belief = unpack_belief(
+      cache.storage["posterior_mean"][rows, pslots],
+      cache.storage["posterior_sqrt_tril"][rows, pslots],
+      dtype=frames["state"].dtype,
+    )
+    return frames, belief.detach()
 
   def episode_prefix(self, episode: int, t: int) -> tuple[BeliefState, TensorDict]:
     """Gather frames 0..t in chronological order from one physical env slot."""

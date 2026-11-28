@@ -14,7 +14,7 @@ from supermimic.estimator_inputs import (
   v8_actor_features,
   v8_tracking_frame,
 )
-from supermimic.utils.lie_state import LieState
+from supermimic.utils.lie_state import LieState, heading_measurement
 from supermimic.validation.config import scenario_seed
 from supermimic.validation.nominal_runtime import NominalRuntime
 
@@ -55,22 +55,17 @@ class HeadingObservations:
     self, estimator, belief, bad, truth, active, frame, noise_ids, std, applied=None
   ):
     valid = self.valid[frame, noise_ids] & active & ~bad
-    # The training filter rejects a vertical forward axis. Isolate the affected row.
-    horizontal = belief.mean.rotation[..., :2, 0].square().sum(-1)
-    singular = horizontal <= torch.finfo(horizontal.dtype).eps
-    bad = bad | (valid & singular)
-    ids = (valid & ~singular).nonzero().flatten()
+    yaw, usable = heading_measurement(
+      truth.rotation, std * self.noise[frame, noise_ids]
+    )
+    ids = (valid & usable).nonzero().flatten()
     if not len(ids):
       return belief, bad
-    yaw = (
-      estimator.heading_observation(truth.index(ids))
-      + std * self.noise[frame, noise_ids[ids]]
-    )
-    corrected = estimator.correct_heading(
-      belief.index(ids), torch.atan2(yaw.sin(), yaw.cos()), std
+    corrected, fused = estimator.correct_heading(
+      belief.index(ids), yaw[ids], std, return_applied=True
     )
     if applied is not None:
-      applied[ids] = True
+      applied[ids] = fused
     bad[ids] |= belief_invalid(corrected)
     mean = LieState(
       *(

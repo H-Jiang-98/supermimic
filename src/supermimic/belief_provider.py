@@ -366,27 +366,22 @@ class BeliefProvider:
         for ids, piece in pieces:
           lower = lower.index_copy(0, ids, piece.covariance_sqrt)
         belief = BeliefState(LieState(**fields), covariance_sqrt=lower)
+      summary = {"innovation_norm": measurement.new_zeros(batch)}
       if heading is not None:
+        skipped = heading_mask.new_zeros((), dtype=torch.long)
         heading_ids = heading_mask.nonzero().flatten()
         if len(heading_ids):
-          corrected = self.estimator.correct_heading(
-            belief.index(heading_ids), heading[heading_ids], heading_std
+          corrected, applied = self.estimator.correct_heading(
+            belief.index(heading_ids),
+            heading[heading_ids],
+            heading_std,
+            return_applied=True,
           )
-          fields = {
-            name: getattr(belief.mean, name).index_copy(
-              0, heading_ids, getattr(corrected.mean, name)
-            )
-            for name in _FIELDS
-          }
-          belief = BeliefState(
-            LieState(**fields),
-            covariance_sqrt=belief.covariance_sqrt.index_copy(
-              0, heading_ids, corrected.covariance_sqrt
-            ),
-          )
+          skipped = (~applied).sum()
+          belief = belief.index_copy(heading_ids, corrected)
+        summary["heading_skipped"] = skipped
       if not track_grad:
         belief, context = belief.detach(), context.detach()
-      summary = {"innovation_norm": measurement.new_zeros(batch)}
       for ids, diagnostic in diagnostics:
         summary["innovation_norm"][ids] = (
           diagnostic.innovation_norm

@@ -8,7 +8,7 @@ must explicitly commit its returned candidate belief and manage model versions.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -21,6 +21,7 @@ from supermimic.utils.lie_state import (
   TANGENT_DIM,
   LieState,
   boxplus,
+  heading_projection_valid,
   local_error,
   reset_jacobian,
   skew,
@@ -227,7 +228,7 @@ class LieBeliefFilter:
     rotation = mean.rotation
     x, y = rotation[..., 0, 0], rotation[..., 1, 0]
     horizontal = x.square() + y.square()
-    if validate and (horizontal <= torch.finfo(rotation.dtype).eps).any():
+    if validate and not heading_projection_valid(rotation).all():
       raise ValueError("Heading is undefined for a vertical body forward axis")
     pitch = (y * rotation[..., 0, 2] - x * rotation[..., 1, 2]) / horizontal
     yaw = (x * rotation[..., 1, 1] - y * rotation[..., 0, 1]) / horizontal
@@ -235,8 +236,13 @@ class LieBeliefFilter:
     return torch.cat((attitude, x.new_zeros(*x.shape, 67)), -1).unsqueeze(-2)
 
   def correct_heading(
-    self, belief: BeliefState, heading: torch.Tensor, heading_std: float
-  ) -> BeliefState:
+    self,
+    belief: BeliefState,
+    heading: torch.Tensor,
+    heading_std: float,
+    *,
+    return_applied=False,
+  ):
     """Fuse one new heading packet per supplied row, in radians.
 
     The collection provider selects packet-bearing rows before calling this
@@ -252,23 +258,40 @@ class LieBeliefFilter:
       raise ValueError("Heading must be finite and match the belief dtype/device")
     if not math.isfinite(heading_std) or heading_std <= 0:
       raise ValueError("Heading standard deviation must be finite and positive")
-    horizontal = belief.mean.rotation[..., :2, 0].square().sum(-1)
-    # One boundary decision for the selected real packets; no heading validation
-    # (or correction) is present in the imagined tensor loop.
-    if not (
-      torch.isfinite(heading) & (horizontal > torch.finfo(heading.dtype).eps)
-    ).all():
-      raise ValueError("Heading must be finite with a nonvertical body forward axis")
-    delta = heading - self.heading_observation(belief.mean)
+    result, applied = self.correct_heading_kernel(
+      belief, heading, heading.new_tensor([heading_std])
+    )
+    self._validate_belief(result)
+    return (result, applied) if return_applied else result
+
+  def correct_heading_kernel(self, belief, heading, std):
+    """Fuse packet-bearing rows with a defined heading, without host decisions."""
+    rotation = belief.mean.rotation
+    applied = torch.isfinite(heading) & heading_projection_valid(rotation)
+    # Safe operands are needed on the inactive branch for finite backward as well.
+    identity = torch.eye(3, device=rotation.device, dtype=rotation.dtype)
+    safe_mean = replace(
+      belief.mean, rotation=torch.where(applied[..., None, None], rotation, identity)
+    )
+    delta = torch.where(applied, heading, 0) - self.heading_observation(safe_mean)
     innovation = torch.atan2(delta.sin(), delta.cos()).unsqueeze(-1)
-    jacobian = self.heading_jacobian(belief.mean, validate=False)
-    std = heading.new_tensor([heading_std])
+    jacobian = self.heading_jacobian(safe_mean, validate=False)
     lower, correction, *_ = self._correct_factor(
       belief.covariance_sqrt, jacobian, std, innovation
     )
-    result = BeliefState(boxplus(belief.mean, correction), covariance_sqrt=lower)
-    self._validate_belief(result)
-    return result
+    corrected = boxplus(safe_mean, correction)
+    mean = LieState(
+      **{
+        name: torch.where(
+          applied[..., None, None] if name == "rotation" else applied[..., None],
+          value,
+          getattr(belief.mean, name),
+        )
+        for name, value in vars(corrected).items()
+      }
+    )
+    lower = torch.where(applied[..., None, None], lower, belief.covariance_sqrt)
+    return BeliefState(mean, covariance_sqrt=lower), applied
 
   def transition_jacobian(
     self,
@@ -478,6 +501,13 @@ class LieBeliefFilter:
     jacobian = self.transition_jacobian(mean, action, context, nominal)
     lower = self._propagate(jacobian, covariance_sqrt, factor)
     return BeliefState(nominal, covariance_sqrt=lower), jacobian, factor
+
+  def replay_step_kernel(self, belief, action, context, measurement, std):
+    """One differentiable replay step on sealed inputs, without per-frame diagnostics."""
+    predicted = self._prediction_kernel(
+      belief.mean, belief.covariance_sqrt, action, context
+    )[0]
+    return self._correction_kernel(predicted, measurement, std)[0]
 
   def predict_correct_kernel(
     self,

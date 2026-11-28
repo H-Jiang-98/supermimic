@@ -107,8 +107,29 @@ class EITTrainingCfg:
   validation_stride: int = 5
   validation_batch_size: int = 4
   posterior_save_stride: int = 1
+  lambda_nll: float | None = None
+  cov_num_windows: int = 32
+  cov_horizon: int = 16
+  cov_microbatch_size: int = 1
+  cov_validation_windows: int = 8
+  cov_validation_horizon: int = 16
 
   def __post_init__(self):
+    if self.lambda_nll is not None and (
+      type(self.lambda_nll) not in (float, int)
+      or not math.isfinite(self.lambda_nll)
+      or self.lambda_nll < 0
+    ):
+      raise ValueError("lambda_nll must be finite and nonnegative")
+    for name in (
+      "cov_num_windows",
+      "cov_horizon",
+      "cov_microbatch_size",
+      "cov_validation_windows",
+      "cov_validation_horizon",
+    ):
+      if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+        raise ValueError(f"{name} must be a positive integer")
     if type(self.validation_stride) is not int or self.validation_stride < 2:
       raise ValueError("validation_stride must be at least two")
     if type(self.validation_batch_size) is not int or self.validation_batch_size < 1:
@@ -121,6 +142,11 @@ def saved_loop_config(checkpoint: dict) -> dict:
   """Read EIT loop settings from checkpoints written before or after full-batch normalization."""
   config = checkpoint["loop_config"].copy()
   config.pop("normalization_batch_size", None)
+  if "lambda_nll" not in config:
+    defaults = asdict(EITTrainingCfg())
+    config.update(
+      {k: v for k, v in defaults.items() if k.startswith("cov_") or k == "lambda_nll"}
+    )
   return config
 
 
@@ -184,6 +210,18 @@ class EITTraining(BeliefModelTraining):
       )
     # Reuse all model-loop preconditions, then explicitly undo its fixed-actor mode.
     super().__init__(runner, cfg or EITTrainingCfg())
+    if self.cfg.lambda_nll is not None:
+      if (
+        not runner.cfg.estimator_inputs.v8
+        or runner.cfg.estimator_inputs.group not in ("mean", "belief")
+      ):
+        raise ValueError("lambda_nll requires v8 mean or belief")
+      if (
+        self.cfg.lambda_nll > 0
+        and runner.cfg.replay_ratio != 0
+        and runner.cfg.buffer_size <= self.cfg.cov_horizon
+      ):
+        raise ValueError("buffer_size must cover the covariance horizon plus one frame")
     runner.replay_buffer.enable_posterior_cache(
       self.cfg.posterior_save_stride, runner.cfg.history_length
     )
@@ -688,12 +726,19 @@ class EITTraining(BeliefModelTraining):
       lengths = runner.replay_buffer.training_episode_lengths()
       train_ids = [e for e in lengths if e % self.cfg.validation_stride]
       valid_ids = [e for e in lengths if not e % self.cfg.validation_stride]
-      fit_starts = runner.replay_buffer.model_fit_starts(
-        train_ids, valid_ids, learner.mean_cfg.window_frames
-      )
+      sweep = self.cfg if self.cfg.lambda_nll is not None else None
+      fit_starts = learner.fit_starts(runner.replay_buffer, train_ids, valid_ids, sweep)
+      fit_options = {}
+      if sweep is not None:
+        fit_options["covariance_sweep"] = sweep
+        if sweep.lambda_nll > 0:
+          fit_options.update(
+            estimator=runner.posterior_provider.estimator,
+            heading_std=runner.cfg.heading_std,
+          )
       ready = bool(
         len(fit_starts[0])
-        and len(fit_starts[3])
+        and len(fit_starts[2])
         and self._cache_budget["available_policy_starts"]
       )
       if not ready:
@@ -708,6 +753,7 @@ class EITTraining(BeliefModelTraining):
               fresh[:0],
               self.cfg.validation_batch_size,
               fit_starts=fit_starts,
+              **fit_options,
             )
           for name, seconds in learner.last_profile.items():
             update_seconds[name] = update_seconds.get(name, 0.0) + seconds
@@ -725,10 +771,31 @@ class EITTraining(BeliefModelTraining):
                 **self._policy_budget,
                 "mean_updates": train["mean_updates"],
                 "covariance_updates": train["cov_updates"],
-                "available_training_pairs": train["cov_pairs"],
-                "available_validation_pairs": validation["cov_pairs"],
+                **(
+                  {
+                    "available_training_pairs": train["cov_pairs"],
+                    "available_validation_pairs": validation["cov_pairs"],
+                  }
+                  if "cov_pairs" in train
+                  else {
+                    "available_cov_training_windows": train["available_cov_windows"],
+                    "available_cov_validation_windows": validation[
+                      "available_cov_windows"
+                    ],
+                  }
+                ),
                 "covariance_pair_draws": train["cov_pair_draws"],
                 "covariance_validation_draws": validation["cov_pair_draws"],
+                **(
+                  {
+                    "covariance_window_draws": train["cov_window_draws"],
+                    "covariance_validation_window_draws": validation[
+                      "cov_window_draws"
+                    ],
+                  }
+                  if sweep is not None
+                  else {}
+                ),
                 "mean_windows": train["mean_windows"],
                 "available_training_windows": train["available_mean_windows"],
               },
@@ -996,6 +1063,12 @@ class EITTraining(BeliefModelTraining):
           **{"Budget/" + k: v for k, v in budget.items()},
           **{"Perf/" + k: v for k, v in seconds.items()},
         }
+        if runner.cfg.estimator_inputs.v8:
+          packet_skips, filter_skips = (
+            runner.collection_observations.heading_skips.tolist()
+          )
+          losses["Collection/heading_packets_skipped"] = packet_skips
+          losses["Collection/heading_corrections_skipped"] = filter_skips
         # Keep original EIT diagnostics for reports and checkpoint log recovery.
         for key in mean_loss_keys:
           source = "Model/" + key
@@ -1056,6 +1129,8 @@ class EITTraining(BeliefModelTraining):
         collected = 0
         seconds.clear()
         budget.clear()
+        if runner.cfg.estimator_inputs.v8:
+          runner.collection_observations.heading_skips.zero_()
 
       try:
         with ThreadPoolExecutor(max_workers=1) as uploader:
@@ -1066,6 +1141,10 @@ class EITTraining(BeliefModelTraining):
             for name, value in metrics["profiling"]["seconds"].items():
               seconds[name] = seconds.get(name, 0.0) + value
             for update in metrics["updates"]:
+              # A held-out metric belongs only to the update that scored it.
+              for key in tuple(latest):
+                if key.startswith("ModelValidation/"):
+                  del latest[key]
               for section, prefix in (
                 ("train", "Model/"),
                 ("validation", "ModelValidation/"),
@@ -1082,6 +1161,8 @@ class EITTraining(BeliefModelTraining):
                   "critic_updates",
                   "covariance_pair_draws",
                   "covariance_validation_draws",
+                  "covariance_window_draws",
+                  "covariance_validation_window_draws",
                   "mean_windows",
                   "policy_starts_drawn",
                   "imagined_steps",

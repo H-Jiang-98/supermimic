@@ -2,10 +2,14 @@
 
 import torch
 
+from supermimic.utils.lie_state import heading_measurement
+
 
 class CollectionObservations:
   def __init__(self, config, device, seed):
     self.config = config
+    # Per log interval: rejected scheduled packets, rejected filter corrections.
+    self.heading_skips = torch.zeros(2, dtype=torch.long, device=device)
     self.generators = {}
     for offset, name in enumerate(("heading", "gt"), 101):
       generator = torch.Generator(device=device)
@@ -36,16 +40,16 @@ class CollectionObservations:
       self.phase = torch.where(reset, random[..., 2], self.phase)
     now = time_index * dt * self.rate + self.phase
     before = (time_index - 1) * dt * self.rate + self.phase
-    valid = (self.rate > 0) & (now.floor() > before.floor())
+    scheduled = (self.rate > 0) & (now.floor() > before.floor())
     noise = torch.randn(
       *shape,
       device=random.device,
       dtype=random.dtype,
       generator=self.generators["heading"],
     )
-    yaw = torch.atan2(truth.rotation[..., 1, 0], truth.rotation[..., 0, 0])
-    yaw = yaw + cfg.heading_std * noise
-    yaw = torch.atan2(yaw.sin(), yaw.cos())
+    yaw, usable = heading_measurement(truth.rotation, cfg.heading_std * noise)
+    self.heading_skips[0].add_((scheduled & ~usable).sum())
+    valid = scheduled & usable
     return torch.where(valid, yaw, 0), valid
 
   def gt_noise(self, reference):

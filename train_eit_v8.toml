@@ -3,7 +3,7 @@ environment_root = "/mnt/cpfs/zbl-cpfs-new/USERS/leojiang/supermimic_ws" # 使�
 dataset_root = "/mnt/cpfs/zbl-cpfs-new/dataset/leojiang/supermimic_ws"
 motion_file = "motions/*.npz" # 相对 dataset_root；支持单个 NPZ 或 glob。
 checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
-experiment = "eit_v8_three_methods_residual_Lafan_h32_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
+experiment = "eit_v8_Lafan_h32_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
 
 [training]
 policy_version = "v8"
@@ -18,7 +18,7 @@ jacobian_backend = "increment" # 35 维网络增量求导，再通过积分组�
 eager = false # CUDA 默认编译训练热点，true 用于 eager 对照。
 policy_cuda_graphs = true # 完整 actor–critic 更新单图回放；actor 尾批整次回退，eager=true 关闭。
 num_envs = 2048
-max_iterations = 300_000 # 每个环境的累计物理步数
+max_iterations = 30_000 # 每个环境的累计物理步数
 buffer_size = 1000
 replay_ratio = 16
 sampling_mode = "return"
@@ -31,7 +31,10 @@ mean_updates = 10
 mean_batch_size = 2048
 mean_window_frames = 8
 cov_lr = 2e-4
-cov_batch_size = 8192
+cov_num_windows = 1024
+cov_horizon = 16 # 每窗的转移数，读取 H + 1 帧。
+cov_microbatch_size = 512 # 每次反传的窗口数，所有窗口共用一次 Adam 更新。
+cov_batch_size = 8192 # 旧单步模式批大小，也限制 λ=0 的单步计算分块。
 # cov_pair_budget = 143360 # 省略时按 mean_updates × mean_batch_size × (mean_window_frames − 1) 推导
 
 policy_lr = 2e-4
@@ -45,10 +48,10 @@ critic_epochs = 5
 critic_minibatches = 4
 # critic_microbatch_size = 128
 exploration = 0.0 # std of action noise
-mean_hidden_dims = [2048, 2048, 2048] # World model mean head
-cov_hidden_dims = [128, 64] # World model process covariance head
+mean_hidden_dims = [1024,1024,1024] # World model mean head
+cov_hidden_dims = [256, 128] # World model process covariance head
 actor_hidden_dims = [2048, 1024, 512, 256]
-film_hidden_dims = [128, 64] # FiLM MLP 隐藏层；列表长度控制深度，各元素控制宽度。
+film_hidden_dims = [256, 128] # FiLM MLP 隐藏层；列表长度控制深度，各元素控制宽度。
 # v8 输入为 45 维协方差编码，输出 gamma/beta 各 actor_hidden_dims[0] 维。
 # 三组使用相同 FiLM 形状；仅 belief 启用并训练，GT/mean 旁路。
 # 输出层保持零初始化；学习率沿用 policy_lr。
@@ -58,9 +61,11 @@ jacobian_batch_chunk_size = 512
 # 仅划分 world model fitting 的训练/在线验证数据；policy 使用所有有效后验起点。
 # 验证与训练均从有效窗口/相邻转移对中均匀、有放回抽样。
 ["wm validation"]
-validation_stride = 5 # episode_id % validation_stride == 0 留作 world model 验证；>= 2。
-validation_batch_size = 4 # 每组验证窗口数；窗口长度沿用 training.mean_window_frames。
-cov_validation_pairs = 8192 # 每组验证相邻转移对数量。
+validation_stride = 10 # episode_id % validation_stride == 0 留作 world model 验证；>= 2。
+validation_batch_size = 128 # 每组验证窗口数；窗口长度沿用 training.mean_window_frames。
+cov_validation_windows = 128
+cov_validation_horizon = 16
+cov_validation_pairs = 2048 # 每组验证相邻转移对数量。
 
 [env.sim.mujoco]
 iterations = 20 # 当前任务默认：10； 约束求解器的外层迭代上限。
@@ -78,16 +83,30 @@ joint_position = 0.006
 joint_velocity = 0.30
 
 [methods.gt]
-gpus = [1]
+gpus = [4]
 seeds = [2027]
 residual_actor = true
 
-[methods.mean]
+[[methods.mean]]
 gpus = [0]
 seeds = [2027]
 residual_actor = true
+lambda_NLL = 0
 
-[methods.belief]
+#[[methods.mean]]
+#gpus = [0]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 1
+
+[[methods.belief]]
 gpus = [1]
 seeds = [2027]
 residual_actor = true
+lambda_NLL = 0
+
+[[methods.belief]]
+gpus = [2]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 1

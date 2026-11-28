@@ -149,3 +149,90 @@ def test_heading_rejects_invalid_noise_before_provider_commit(std):
       heading_std=std,
     )
   assert provider.state is None
+
+
+@pytest.mark.parametrize(
+  "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+)
+def test_mask_singular_and_nonfinite_heading_preserves_rows_and_gradients(device):
+  from tests.test_estimator_belief_filter import on_device
+
+  estimator, belief, _, _ = on_device(3, device)
+  rotation = belief.mean.rotation.clone()
+  rotation[0] = rotation.new_tensor(
+    [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]
+  )
+  rotation.requires_grad_()
+  factor = belief.covariance_sqrt.detach().requires_grad_()
+  belief = BeliefState(replace(belief.mean, rotation=rotation), covariance_sqrt=factor)
+  heading = rotation.new_tensor([0.5, float("nan"), -0.3], requires_grad=True)
+  result, applied = estimator.correct_heading(
+    belief, heading, 0.05, return_applied=True
+  )
+  assert applied.tolist() == [False, False, True]
+  for name in vars(belief.mean):
+    assert torch.equal(getattr(result.mean, name)[:2], getattr(belief.mean, name)[:2])
+  assert torch.equal(result.covariance_sqrt[:2], factor[:2])
+  reference = estimator.correct_heading(belief.index([2]), heading[2:], 0.05)
+  assert_same_belief(result.index([2]), reference)
+  (result.mean.rotation.sum() + result.covariance_sqrt.sum()).backward()
+  for grad in (rotation.grad, heading.grad, factor.grad):
+    assert torch.isfinite(grad).all()
+  assert heading.grad[:2].eq(0).all()
+
+
+def test_packet_generator_filters_truth_and_noise_and_counts_only_scheduled():
+  from types import SimpleNamespace
+
+  from supermimic.collection_observations import CollectionObservations
+
+  _, belief, _, _ = _fixture(batch=3)
+  cfg = SimpleNamespace(
+    heading_rate_hz=(1, 1), heading_dropout_probability=0, heading_std=0.05
+  )
+  source = CollectionObservations(cfg, "cpu", 42)
+  rotation = belief.mean.rotation.clone()
+  rotation[0] = so3_exp(torch.tensor([0.0, torch.pi / 2 - 1e-4, 0.0]))
+  state = replace(belief.mean, rotation=rotation)
+  reset, time = torch.ones(3, dtype=torch.bool), torch.ones(3, dtype=torch.long)
+  with patch("torch.randn", return_value=torch.tensor([0.0, float("inf"), 0.0])):
+    yaw, valid = source.packet(state, reset, time, 1.0)
+  assert valid.tolist() == [False, False, True]
+  assert torch.isfinite(yaw).all() and yaw[:2].eq(0).all()
+  assert source.heading_skips.tolist() == [2, 0]
+  source.packet(state, ~reset, time, 0.0)
+  assert source.heading_skips.tolist() == [2, 0]
+
+
+def test_collection_retry_counts_invalid_heading_only_once():
+  from tests.test_estimator_v8 import v8_training
+
+  loop = v8_training()
+  loop.refresh_collection()
+  source = loop.runner.collection_observations
+  # Force scheduled finite packets and make the post-proprioception estimates vertical.
+  estimator = loop.runner.posterior_provider.estimator
+  original = estimator.correct
+
+  def vertical(*args, **kwargs):
+    belief, diagnostics = original(*args, **kwargs)
+    rotation = belief.mean.rotation.new_tensor([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+    return BeliefState(
+      replace(belief.mean, rotation=rotation.expand_as(belief.mean.rotation)),
+      covariance_sqrt=belief.covariance_sqrt,
+    ), diagnostics
+
+  with (
+    patch.object(
+      source,
+      "packet",
+      return_value=(
+        torch.zeros(2, dtype=torch.float64),
+        torch.ones(2, dtype=torch.bool),
+      ),
+    ) as generate,
+    patch.object(estimator, "correct", side_effect=vertical),
+  ):
+    loop.run_step()
+  assert generate.call_count == 1
+  assert source.heading_skips.tolist() == [0, 2]

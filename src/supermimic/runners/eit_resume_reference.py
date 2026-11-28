@@ -24,6 +24,7 @@ from supermimic.belief import BeliefState
 from supermimic.belief_provider import BeliefProvider
 from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator import LieBeliefFilter
+from supermimic.learners.covariance_windows import score_covariance_batch
 from supermimic.motion_loader import motion_content_digest
 from supermimic.runners.eit_resume_contract import REFERENCE_VERSION
 from supermimic.runners.eit_snapshots import file_sha256
@@ -182,23 +183,44 @@ def _private_components(training):
   return wm, learner, policy, env
 
 
-def _model_update(learner, windows, pairs):
-  logs = (
-    learner.update_mean(windows),
-    learner.update_covariance(learner.residual_data(pairs)),
-  )
-  return logs
-
-
-def _model_inputs(inputs, device):
-  return tuple(
-    TensorDict(
-      inputs[name],
-      batch_size=list(inputs[name]["state"].shape[:2]),
-      device=device,
+def _model_update(learner, windows, transitions, anchor, cfg, env, heading_std):
+  mean_logs = learner.update_mean(windows)
+  if cfg.lambda_nll is None:
+    covariance = learner.update_covariance(learner.residual_data(transitions))
+  else:
+    covariance = score_covariance_batch(
+      learner,
+      transitions,
+      anchor,
+      cfg,
+      env.posterior_provider.estimator,
+      heading_std,
+      training=True,
     )
-    for name in ("mean_windows", "covariance_pairs")
-  )
+    # Fixed-reference equality covers losses and optimizer state across versions.
+    covariance.pop("heading_corrections_skipped", None)
+  return mean_logs, covariance
+
+
+def _model_inputs(inputs, device, *, stream_covariance=False):
+  key = "covariance_windows" if "covariance_windows" in inputs else "covariance_pairs"
+  cov_device = "cpu" if stream_covariance else device
+
+  def batch(name, target):
+    return TensorDict(
+      inputs[name], batch_size=list(inputs[name]["state"].shape[:2]), device=target
+    )
+
+  windows, transitions = batch("mean_windows", device), batch(key, cov_device)
+  anchor = None
+  if key == "covariance_windows":
+    mean = LieState(
+      **{k: v.to(cov_device) for k, v in inputs["covariance_anchor_mean"].items()}
+    )
+    anchor = BeliefState(
+      mean, covariance_sqrt=inputs["covariance_anchor_sqrt"].to(cov_device)
+    )
+  return windows, transitions, anchor
 
 
 def _policy_start(payload, replay, device):
@@ -258,7 +280,11 @@ def build_live_reference(training, checkpoint: Path, state: dict):
   ):
     wm, learner, policy, env = _private_components(training)
     replay = training.runner.replay_buffer
-    train_ids, _ = training.episode_split()
+    train_ids = [
+      episode
+      for episode in replay.training_episode_lengths()
+      if episode % training.cfg.validation_stride
+    ]
     length = learner.mean_cfg.window_frames
     candidates = replay.model_window_starts(train_ids, length)
     if not len(candidates):
@@ -270,10 +296,44 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       ],
       length,
     ).select("state", "action", "sim_ctx")
-    pairs = replay.model_windows(
-      replay.model_window_starts(train_ids, 2)[: learner.cov_cfg.batch_size],
-      2,
-    ).select("state", "action", "sim_ctx")
+    cfg = training.cfg
+    if cfg.lambda_nll is None:
+      selected = replay.model_window_starts(train_ids, 2)[: learner.cov_cfg.batch_size]
+      fixed_cov = {"covariance_pairs": dict(replay.model_windows(selected, 2).items())}
+    else:
+      # Fix exactly one sweep update, with the same window/transition budget.
+      if cfg.lambda_nll > 0:
+        candidates = replay.covariance_window_starts(train_ids, cfg.cov_horizon)
+        count = cfg.cov_num_windows
+      else:
+        candidates = replay.model_window_starts(train_ids, 2)
+        count = cfg.cov_num_windows * cfg.cov_horizon
+      if not len(candidates):
+        raise ValueError("Live resume reference has no valid covariance starts")
+      selected = candidates[
+        torch.arange(count, device=candidates.device) % len(candidates)
+      ]
+      # Keep fixed evidence on CPU; unpack only one device microbatch at a time.
+      windowed = cfg.lambda_nll > 0
+      width = cfg.cov_microbatch_size if windowed else learner.cov_cfg.batch_size
+      frame_chunks, means, factors = [], [], []
+      for chunk in selected.split(width):
+        if windowed:
+          batch, anchor = replay.covariance_windows(chunk, cfg.cov_horizon)
+          means.append(_cpu(vars(anchor.mean)))
+          factors.append(anchor.covariance_sqrt.cpu())
+        else:
+          batch = replay.model_windows(chunk, 2)
+        frame_chunks.append(batch.to("cpu"))
+      key = "covariance_windows" if windowed else "covariance_pairs"
+      fixed_cov = {key: dict(torch.cat(frame_chunks).items())}
+      if windowed:
+        fixed_cov.update(
+          covariance_anchor_mean={
+            k: torch.cat([m[k] for m in means]) for k in means[0]
+          },
+          covariance_anchor_sqrt=torch.cat(factors),
+        )
     frames = replay.posterior_frames(
       training.policy_episode_ids(), fields=("episode_id", "time_index")
     )
@@ -285,12 +345,14 @@ def build_live_reference(training, checkpoint: Path, state: dict):
     )
     fixed_model_inputs = cast(
       dict[str, Any],
-      _cpu(
-        {"mean_windows": dict(windows.items()), "covariance_pairs": dict(pairs.items())}
-      ),
+      _cpu({"mean_windows": dict(windows.items()), **fixed_cov}),
     )
-    windows, pairs = _model_inputs(fixed_model_inputs, parameter.device)
-    model_logs = _model_update(learner, windows, pairs)
+    windows, pairs, anchor = _model_inputs(
+      fixed_model_inputs, parameter.device, stream_covariance=cfg.lambda_nll is not None
+    )
+    model_logs = _model_update(
+      learner, windows, pairs, anchor, cfg, env, training.runner.cfg.heading_std
+    )
     model_expected = _cpu(
       {
         "logs": model_logs,
@@ -390,9 +452,19 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
   if reference["verification_execution"] != execution_contract():
     raise ValueError("Live reference and verifier numeric execution contracts differ")
   inputs = reference["inputs"]
-  windows, pairs = _model_inputs(inputs, device)
+  windows, pairs, anchor = _model_inputs(
+    inputs, device, stream_covariance=training.cfg.lambda_nll is not None
+  )
   with fixed_update_execution():
-    model_logs = _model_update(training.learner, windows, pairs)
+    model_logs = _model_update(
+      training.learner,
+      windows,
+      pairs,
+      anchor,
+      training.cfg,
+      training.runner.wm_env,
+      training.runner.cfg.heading_std,
+    )
     equal_tree(
       reference["expected_model"],
       {
@@ -438,6 +510,6 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
     )
   return {
     "mean_windows": len(windows),
-    "covariance_pairs": len(pairs),
+    "covariance_pairs": len(pairs) * (pairs.batch_size[1] - 1),
     "policy_starts": inputs["policy_keys"].tolist(),
   }

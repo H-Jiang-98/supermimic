@@ -87,6 +87,17 @@ class BeliefState:
   def index(self, selection) -> BeliefState:
     return self._with(self.mean.index(selection), self.covariance_sqrt[selection])
 
+  def index_copy(self, rows, other: BeliefState) -> BeliefState:
+    mean = LieState(
+      *(
+        value.index_copy(0, rows, getattr(other.mean, name))
+        for name, value in vars(self.mean).items()
+      )
+    )
+    return self._with(
+      mean, self.covariance_sqrt.index_copy(0, rows, other.covariance_sqrt)
+    )
+
   def to_actor_input(self) -> PosteriorInput:
     return PosteriorInput(
       RpvState(self.mean.rotation, self.mean.position, self.mean.world_velocity),

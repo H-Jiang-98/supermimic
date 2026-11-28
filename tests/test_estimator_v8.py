@@ -500,7 +500,8 @@ def test_v8_launcher_options_and_checkpoint_layout():
   assert "--policy-cuda-graphs" in options
   assert "--stepwise-motion-encoder" not in options
   index = options.index("--film-hidden-dims")
-  assert options[index + 1 : index + 3] == ["128", "64"]
+  widths = [str(width) for width in config["training"]["film_hidden_dims"]]
+  assert options[index + 1 : index + 1 + len(widths)] == widths
   loop = v8_training()
   checkpoint = actor_checkpoint(loop.actor, loop.runner.cfg)
   assert checkpoint["observation_layout"]["frame_dim"] == 102

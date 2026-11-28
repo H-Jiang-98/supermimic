@@ -258,6 +258,12 @@ def main():
   parser.add_argument("--jacobian-batch-chunk-size", type=int)
   parser.add_argument("--jacobian-chunk-size", type=int)
   parser.add_argument("--wandb-project", help="Common runner W&B project")
+  parser.add_argument("--lambda-nll", type=float, default=None)
+  parser.add_argument("--cov-num-windows", type=int, default=32)
+  parser.add_argument("--cov-horizon", type=int, default=16)
+  parser.add_argument("--cov-microbatch-size", type=int, default=1)
+  parser.add_argument("--cov-validation-windows", type=int, default=8)
+  parser.add_argument("--cov-validation-horizon", type=int, default=16)
   parser.add_argument("--run-name", help="Common runner run name")
   args = parser.parse_args()
   for name in ("mean_hidden_dims", "cov_hidden_dims", "film_hidden_dims"):
@@ -364,6 +370,12 @@ def main():
       validation_stride=args.validation_stride,
       validation_batch_size=args.validation_batch_size,
       posterior_save_stride=args.posterior_save_stride,
+      lambda_nll=args.lambda_nll,
+      cov_num_windows=args.cov_num_windows,
+      cov_horizon=args.cov_horizon,
+      cov_microbatch_size=args.cov_microbatch_size,
+      cov_validation_windows=args.cov_validation_windows,
+      cov_validation_horizon=args.cov_validation_horizon,
     )
     policy_cfg = BeliefPolicyLearnerCfg(
       batch_size=args.policy_batch_size,

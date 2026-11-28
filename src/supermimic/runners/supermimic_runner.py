@@ -1279,6 +1279,10 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       )
       if candidate is not None:
         self.posterior_provider.commit(candidate)
+        if inputs.v8:
+          self.collection_observations.heading_skips[1].add_(
+            candidate.diagnostics["heading_skipped"]
+          )
       self._posterior_ready = True
       if inputs.v8:
         self._v8_history = history

@@ -22,6 +22,26 @@ STATE_LAYOUT_VERSION = "gencoord71_world_io_body_state_v2"
 TANGENT_VERSION = "right_se3_additive_body_twist_q_qdot_v2"
 
 
+# Squared horizontal projection of a unit forward axis, shared across dtypes.
+MIN_HEADING_HORIZONTAL_SQUARED = torch.finfo(torch.float32).eps
+
+
+def heading_projection_valid(rotation: torch.Tensor) -> torch.Tensor:
+  horizontal = rotation[..., :2, 0].square().sum(-1)
+  return torch.isfinite(rotation).all(dim=(-2, -1)) & (
+    horizontal > MIN_HEADING_HORIZONTAL_SQUARED
+  )
+
+
+def heading_measurement(rotation, noise):
+  """Generate a wrapped observation, masking undefined yaw before atan2."""
+  valid = heading_projection_valid(rotation) & torch.isfinite(noise)
+  x = torch.where(valid, rotation[..., 0, 0], 1)
+  y = torch.where(valid, rotation[..., 1, 0], 0)
+  angle = torch.atan2(y, x) + torch.where(valid, noise, 0)
+  return torch.atan2(angle.sin(), angle.cos()), valid
+
+
 def skew(vector: torch.Tensor) -> torch.Tensor:
   """Cross-product matrix, with arbitrary leading batch dimensions."""
   x, y, z = vector.unbind(-1)

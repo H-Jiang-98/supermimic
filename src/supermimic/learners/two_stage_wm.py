@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 import torch
 from tensordict import TensorDict
 
+from supermimic.learners.covariance_windows import covariance_phase, process_nll
 from supermimic.learners.learner_utils import validate_optimizer_state
 from supermimic.learners.wm_learner import WorldModelLearner, WorldModelLearnerCfg
 from supermimic.models import Dynamics
@@ -56,15 +57,6 @@ def _check_sizes(lr, *sizes):
     raise ValueError("Learning rate must be finite and positive")
   if any(type(n) is not int or n < 1 for n in sizes):
     raise ValueError("Fit sizes must be positive integers")
-
-
-def process_nll(residual: torch.Tensor, lower: torch.Tensor) -> torch.Tensor:
-  """Per-transition negative log density in the right-local tangent coordinates."""
-  whitened = torch.linalg.solve_triangular(lower, residual.unsqueeze(-1), upper=False)
-  log_scale = lower.diagonal(dim1=-2, dim2=-1).log().sum(-1)
-  return log_scale + 0.5 * (
-    whitened.square().sum((-2, -1)) + residual.shape[-1] * math.log(2 * math.pi)
-  )
 
 
 class TwoStageWorldModelLearner:
@@ -163,43 +155,70 @@ class TwoStageWorldModelLearner:
 
   @torch.no_grad()
   def residual_data(self, pairs: TensorDict) -> TensorDict:
-    current = LieState.from_full(pairs["state"][:, 0])
-    successor = LieState.from_full(pairs["state"][:, 1])
-    action, context = pairs["action"][:, 0], pairs["sim_ctx"][:, 0]
+    return self.transition_data(
+      pairs["state"][:, 0],
+      pairs["state"][:, 1],
+      pairs["action"][:, 0],
+      pairs["sim_ctx"][:, 0],
+    )
+
+  @torch.no_grad()
+  def transition_data(self, state, next_state, action, context):
+    current, successor = LieState.from_full(state), LieState.from_full(next_state)
     predicted = self.dynamics.mean_lie(current, action, context)
     return TensorDict(
       {
         "inputs": self.dynamics.lie_inputs(current, action, context),
         "residual": local_error(predicted, successor),
       },
-      [len(pairs)],
+      state.shape[:-1],
     )
 
   def covariance_loss(self, batch: TensorDict) -> torch.Tensor:
     return process_nll(batch["residual"], self.dynamics.noise_factor(batch["inputs"]))
 
-  def update_covariance(self, batch: TensorDict) -> torch.Tensor:
+  def begin_covariance_update(self):
     self.dynamics.begin_write()
     self.dynamics.eval()
     self.dynamics.mlp.requires_grad_(False)
     self.dynamics.mlp.zero_grad(set_to_none=True)
     self.noise_head.requires_grad_(True)
     self.cov_optimizer.zero_grad(set_to_none=True)
-    loss = self.covariance_loss(batch).mean()
-    if not torch.isfinite(loss):
-      raise FloatingPointError("Non-finite process covariance loss")
-    loss.backward()
+
+  def finish_covariance_update(self, loss):
     # Adam stores squared gradients in parameter precision. A finite gradient
     # can still overflow that second moment and produce an unusable checkpoint.
-    if not all(
-      torch.isfinite(p.grad.square()).all() for p in self.noise_head.parameters()
-    ):
+    valid = torch.stack(
+      [
+        torch.isfinite(loss).all(),
+        *(torch.isfinite(p.grad.square()).all() for p in self.noise_head.parameters()),
+      ]
+    ).all()
+    if not valid:
       self.cov_optimizer.zero_grad(set_to_none=True)
-      raise FloatingPointError("Non-finite squared process covariance gradient")
+      raise FloatingPointError(
+        "Non-finite process covariance loss or squared process covariance gradient"
+      )
     self.cov_optimizer.step()
     self.dynamics.finish_write()
     self.cov_steps += 1
+
+  def update_covariance(self, batch: TensorDict) -> torch.Tensor:
+    self.begin_covariance_update()
+    loss = self.covariance_loss(batch).mean()
+    loss.backward()
+    self.finish_covariance_update(loss.detach())
     return loss.detach()
+
+  def fit_starts(self, replay, train_ids, valid_ids, sweep=None):
+    horizons = (
+      (sweep.cov_horizon, sweep.cov_validation_horizon)
+      if sweep is not None and sweep.lambda_nll > 0
+      else None
+    )
+    return replay.model_fit_starts(
+      train_ids, valid_ids, self.mean_cfg.window_frames, cov_horizons=horizons
+    )
 
   def fit(
     self,
@@ -211,19 +230,31 @@ class TwoStageWorldModelLearner:
     *,
     staged_normalizers=None,
     fit_starts=None,
+    covariance_sweep=None,
+    estimator=None,
+    heading_std=None,
   ) -> tuple[dict, dict]:
     cfg, cov = self.mean_cfg, self.cov_cfg
     timer = StreamTimer(next(self.dynamics.parameters()).device)
     mean_before, cov_before = self.mean_steps, self.cov_steps
     if fit_starts is None:
-      fit_starts = replay.model_fit_starts(train_ids, valid_ids, cfg.window_frames)
+      fit_starts = self.fit_starts(replay, train_ids, valid_ids, covariance_sweep)
     windows, valid_windows, pairs, held_out = fit_starts
     if not len(windows):
       raise ValueError(
         f"No complete {cfg.window_frames}-frame training window in replay"
       )
-    if not len(held_out):
-      raise ValueError("No held-out transition with a recorded successor in replay")
+    if covariance_sweep is not None and covariance_sweep.lambda_nll > 0:
+      if (
+        estimator is None
+        or estimator.dynamics is not self.dynamics
+        or heading_std is None
+      ):
+        raise ValueError(
+          "Covariance windows require the active dynamics filter and heading noise"
+        )
+    if not len(pairs):
+      raise ValueError("No valid covariance training starts in replay")
 
     def sample(starts, batch_size, frames, stream):
       indices = torch.randint(
@@ -257,20 +288,35 @@ class TwoStageWorldModelLearner:
       self.dynamics.eval().requires_grad_(False)
       self.dynamics.zero_grad(set_to_none=True)
 
-      # Only the sampled batch's detached residuals exist at any one time.
-      budget = cov.training_pairs(cfg)
-      total = torch.zeros((), dtype=torch.float64, device=pairs.device)
-      for offset in range(0, budget, cov.batch_size):
-        size = min(cov.batch_size, budget - offset)
-        with timer.measure("residual_extraction_seconds"):
-          data = self.residual_data(sample(pairs, size, 2, "cov_train"))
+      if covariance_sweep is not None:
         with timer.measure("covariance_fit_seconds"):
-          total += self.update_covariance(data).double() * size
-        del data
-      train["cov_pairs"] = len(pairs)
-      train["cov_pair_draws"] = budget
-      train["cov_updates"] = self.cov_steps - cov_before
-      train["Loss/process_nll"] = float(total / budget)
+          train.update(
+            covariance_phase(
+              self,
+              replay,
+              pairs,
+              covariance_sweep,
+              estimator,
+              heading_std,
+              training=True,
+            )
+          )
+        train["cov_updates"] = self.cov_steps - cov_before
+      else:
+        # Only the sampled batch's detached residuals exist at any one time.
+        budget = cov.training_pairs(cfg)
+        total = torch.zeros((), dtype=torch.float64, device=pairs.device)
+        for offset in range(0, budget, cov.batch_size):
+          size = min(cov.batch_size, budget - offset)
+          with timer.measure("residual_extraction_seconds"):
+            data = self.residual_data(sample(pairs, size, 2, "cov_train"))
+          with timer.measure("covariance_fit_seconds"):
+            total += self.update_covariance(data).double() * size
+          del data
+        train["cov_pairs"] = len(pairs)
+        train["cov_pair_draws"] = budget
+        train["cov_updates"] = self.cov_steps - cov_before
+        train["Loss/process_nll"] = float(total / budget)
 
       with torch.no_grad(), timer.measure("model_validation_seconds"):
         validation = {
@@ -290,15 +336,34 @@ class TwoStageWorldModelLearner:
               for k, v in zip(self.mean.loss_group_weights, groups, strict=True)
             }
           )
-        total.zero_()
-        for offset in range(0, cov.validation_pairs, cov.batch_size):
-          size = min(cov.batch_size, cov.validation_pairs - offset)
-          batch = self.residual_data(sample(held_out, size, 2, "cov_validation"))
-          total += self.covariance_loss(batch).double().sum()
-          del batch
-        validation["cov_pairs"] = len(held_out)
-        validation["cov_pair_draws"] = cov.validation_pairs
-        validation["Loss/process_nll"] = float(total / cov.validation_pairs)
+        if not len(held_out):
+          windowed = covariance_sweep is not None and covariance_sweep.lambda_nll > 0
+          validation["available_cov_windows" if windowed else "cov_pairs"] = 0
+          validation["cov_pair_draws"] = 0
+          if covariance_sweep is not None:
+            validation["cov_window_draws"] = 0
+        elif covariance_sweep is not None:
+          validation.update(
+            covariance_phase(
+              self,
+              replay,
+              held_out,
+              covariance_sweep,
+              estimator,
+              heading_std,
+              training=False,
+            )
+          )
+        else:
+          total.zero_()
+          for offset in range(0, cov.validation_pairs, cov.batch_size):
+            size = min(cov.batch_size, cov.validation_pairs - offset)
+            batch = self.residual_data(sample(held_out, size, 2, "cov_validation"))
+            total += self.covariance_loss(batch).double().sum()
+            del batch
+          validation["cov_pairs"] = len(held_out)
+          validation["cov_pair_draws"] = cov.validation_pairs
+          validation["Loss/process_nll"] = float(total / cov.validation_pairs)
       for phase, metrics in (("training", train), ("validation", validation)):
         for key, value in metrics.items():
           if not math.isfinite(value):
