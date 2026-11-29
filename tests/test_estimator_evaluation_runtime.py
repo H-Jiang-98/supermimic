@@ -91,8 +91,8 @@ def test_small_positive_modes_and_true_null_directions_in_one_batch(dtype):
   error[:3, 0], error[:3, 1] = 0.002, -0.002
   error[2, 8] = 1e-30
   # [a, -a, 0, ...] is an eigenvector with eigenvalue 1 - correlation.
-  expected_distance = 2 * error[:, 0].double().square() / (
-    1 - covariance[:, 0, 1].double()
+  expected_distance = (
+    2 * error[:, 0].double().square() / (1 - covariance[:, 0, 1].double())
   )
 
   distance, rank, violation, covered = rpv_ellipsoid(error, covariance)
@@ -226,11 +226,11 @@ def test_recording_and_diagnostics_preserve_physical_frames_and_rng(
       assert torch.equal(episode["action"][t], expected[t][0][episode["env_id"]])
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_export_parity_on_recorded_reset_and_live_inputs(tmp_path, group):
   with physical_runner(tmp_path, group) as runner, torch.no_grad():
     actor = runner.policy_learner.actor
-    if group == "C":
+    if group == "belief":
       actor.film[-1].weight.normal_(std=0.05)
     actor.decoder[-1].bias[0] = 2.0
     runner.env.clip_actions = 0.5
@@ -251,10 +251,10 @@ def test_export_parity_on_recorded_reset_and_live_inputs(tmp_path, group):
         backend(inputs).clamp(-0.5, 0.5), limited[:1], atol=1e-5, rtol=1e-5
       )
       assert (raw.abs() > 0.5).any()
-      if group == "C":
+      if group == "belief":
         stressed = inputs.clone()
         # Increase all nine log standard deviations in each reference block.
-        stressed["task_uncertainty"].reshape(1, 10, 45)[:, :, :9] += 8
+        stressed["task_uncertainty"][:, :9] += 8
         torch.testing.assert_close(
           backend(stressed), actor(stressed), atol=1e-5, rtol=1e-5
         )

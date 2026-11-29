@@ -32,7 +32,7 @@ from supermimic.tasks.env_cfgs import configure_estimator_env_cfg, gencoord_env_
 
 
 @contextmanager
-def physical_runner(tmp_path, group="C"):
+def physical_runner(tmp_path, group="belief"):
   motion = tmp_path / "motion.npz"
   stationary_motion(motion)
   env_cfg = configure_estimator_env_cfg(gencoord_env_cfg())
@@ -72,7 +72,7 @@ def runner_action(runner, obs):
   return inputs, runner.wm_env.limit_actions(runner.policy_learner.actor(inputs))
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_adapter_matches_collection_features_posterior_and_actions_across_reset(
   tmp_path, group
 ):
@@ -170,7 +170,7 @@ def test_adapter_reset_does_not_reset_physics_and_rejects_skipped_frames(tmp_pat
 def test_evaluation_loader_is_private_and_checks_estimator_contract(
   tmp_path, legacy, legacy_filter
 ):
-  with physical_runner(tmp_path, "B") as runner:
+  with physical_runner(tmp_path, "mean") as runner:
     saved = {
       "version": EIT_POLICY_TRAINING_VERSION,
       "stage": "policy",
@@ -179,7 +179,7 @@ def test_evaluation_loader_is_private_and_checks_estimator_contract(
       "loop_config": {"posterior_save_stride": 1},
       "model_revision": runner._dynamics.model_revision,
       "critic": BeliefCritic(
-        "B", runner._sim_context.output_dim, runner.cfg.critic_hidden_dims
+        "mean", runner._sim_context.output_dim, runner.cfg.critic_hidden_dims
       ).checkpoint(),
       "runner_config": asdict(runner.cfg),
       "world_model": deepcopy(runner._wm.bundle()),
@@ -193,7 +193,7 @@ def test_evaluation_loader_is_private_and_checks_estimator_contract(
       contract["input_dim"] += 1
       weights = saved["critic"]["state_dict"]
       weights["mlp.0.weight"] = torch.nn.functional.pad(weights["mlp.0.weight"], (0, 1))
-      with pytest.raises(ValueError, match=EIT_POLICY_TRAINING_VERSION):
+      with pytest.raises(ValueError, match="v8 or v9"):
         validate_eit_checkpoint_contract(saved, stage="policy")
     if legacy_filter:
       saved["posterior_replay_protocol"] = "incremental_posterior_tril_f32_v1"
@@ -210,6 +210,10 @@ def test_evaluation_loader_is_private_and_checks_estimator_contract(
         )
       with pytest.raises(ValueError):
         validate_eit_checkpoint_contract(saved, stage="policy")
+    if legacy or legacy_filter:
+      with pytest.raises(ValueError):
+        evaluation_config(saved)
+      return
     saved["runner_config"]["wandb_run_path"] = "unused/source/run"
     saved["runner_config"]["estimator_inputs"]["mode"] = "train"
     saved["actor"]["input_config"]["mode"] = "train"
@@ -238,14 +242,19 @@ def test_evaluation_rejects_old_checkpoint_before_starting_environment(
 ):
   checkpoint = tmp_path / "training.pt"
   torch.save({"version": version, "stage": stage}, checkpoint)
-  with pytest.raises(ValueError, match=EIT_TRAINING_VERSION):
+  with pytest.raises(ValueError, match="v8 or v9"):
     evaluate(checkpoint, tmp_path / "motion.npz")
 
 
 @pytest.mark.parametrize("replay_mode", ["model", "full"])
 def test_model_checkpoint_contract_accepts_training_or_diagnostic_replay(replay_mode):
   validate_eit_checkpoint_contract(
-    {"version": EIT_TRAINING_VERSION, "stage": "model", "replay_mode": replay_mode}
+    {
+      "version": EIT_TRAINING_VERSION,
+      "stage": "model",
+      "replay_mode": replay_mode,
+      "runner_config": {"estimator_inputs": {"policy_version": "v9"}},
+    }
   )
 
 
@@ -255,14 +264,18 @@ def test_model_checkpoint_contract_accepts_training_or_diagnostic_replay(replay_
 )
 def test_inference_rejects_missing_or_invalid_replay_contract(stage, replay_mode):
   version = EIT_POLICY_TRAINING_VERSION if stage == "policy" else EIT_TRAINING_VERSION
-  saved = {"version": version, "stage": stage}
+  saved = {
+    "version": version,
+    "stage": stage,
+    "runner_config": {"estimator_inputs": {"policy_version": "v9"}},
+  }
   if replay_mode is not None:
     saved["replay_mode"] = replay_mode
   with pytest.raises(ValueError, match="Invalid replay mode"):
     evaluation_config(saved)
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 @pytest.mark.parametrize(
   "fault",
   [
@@ -303,7 +316,7 @@ def test_inference_rejects_incompatible_critic_before_building_models(group, fau
   elif fault == "missing_contract":
     del saved["critic"]["contract"]
   elif fault == "wrong_group":
-    contract["config"]["group"] = "B" if group == "A" else "A"
+    contract["config"]["group"] = "mean" if group == "gt" else "gt"
   elif fault == "wrong_encoding":
     contract["config"]["covariance_encoding"] = "unknown_encoding"
   elif fault == "wrong_context":
@@ -346,8 +359,11 @@ def test_reference_scrub_refreshes_goal_without_refusing_the_measurement(
     assert adapter.provider.state is belief
     assert adapter.provider.generation == generation
     assert torch.equal(torch.random.get_rng_state(), rng)
-    assert torch.equal(adapter.last_inputs["history"], inputs["history"])
-    assert not torch.equal(adapter.last_inputs["goal_motion"], inputs["goal_motion"])
+    assert torch.equal(
+      adapter.last_inputs["history"][..., :93], inputs["history"][..., :93]
+    )
+    feature = "goal_motion" if reference_change == "time" else "history"
+    assert not torch.equal(adapter.last_inputs[feature], inputs[feature])
     assert not torch.equal(changed, actions)
     assert torch.equal(adapter.act(obs), changed)
     assert torch.equal(torch.random.get_rng_state(), rng)
@@ -365,5 +381,5 @@ def test_cached_action_rejects_changed_model_or_context(tmp_path, change, monkey
     else:
       context = runner._sim_context.read(runner.env.unwrapped) + 0.1
       monkeypatch.setattr(runner._sim_context, "read", lambda _: context)
-    with pytest.raises(ValueError, match="version or context"):
+    with pytest.raises(ValueError, match="version changed|context changed"):
       adapter.act()

@@ -132,6 +132,40 @@ def test_prepare_retry_does_not_mutate_state_or_consume_randomness():
   assert other.state is None
 
 
+def test_collection_frame_validation_handles_partial_reset_and_keyed_retry():
+  provider, _, measurement, action, context = setup_provider()
+  advance(provider, measurement, action, context, [True] * 3)
+  original = provider.state
+  context = context.clone()
+  context[1] += 1
+  frame = dict(
+    measurement=measurement,
+    previous_action=action,
+    episode_id=torch.tensor([0, 10, 2]),
+    time_index=torch.tensor([1, 0, 1]),
+    reset_mask=torch.tensor([False, True, False]),
+    context=context,
+    reuse_committed=True,
+  )
+  for changes, message in (
+    (dict(episode_id=torch.tensor([0, -1, 2])), "nonnegative"),
+    (dict(time_index=torch.tensor([-1, 0, 1])), "nonnegative"),
+    (dict(time_index=torch.tensor([1, 1, 1])), "does not follow"),
+    (dict(episode_id=torch.tensor([7, 10, 2])), "does not follow"),
+    (dict(episode_id=torch.tensor([0, 1, 2])), "requires a new episode_id"),
+    (dict(context=context + 1), "Context changed for live slots"),
+  ):
+    with pytest.raises(ValueError, match=message):
+      provider.prepare(**(frame | changes))
+    assert provider.state is original
+  candidate = provider.prepare(**frame)
+  provider.commit(candidate)
+  assert provider.prepare(**frame) is candidate.state.belief
+  with pytest.raises(ValueError, match="Cached posterior context changed"):
+    provider.prepare(**(frame | dict(context=original.context)))
+  assert provider.state is candidate.state
+
+
 def test_rollout_does_not_numerically_revalidate_committed_factors():
   provider, _, measurement, action, context = setup_provider()
   advance(provider, measurement, action, context, [True] * 3)

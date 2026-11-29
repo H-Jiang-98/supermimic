@@ -15,7 +15,7 @@ from supermimic.scripts.benchmark_eit_online import (
 from tests.test_estimator_eit_inference import physical_runner
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_timing_hook_does_not_change_actions_posteriors_or_rng(tmp_path, group):
   with physical_runner(tmp_path, group) as runner:
     args = (runner.env, runner.policy_learner.actor, runner._wm, runner.cfg)

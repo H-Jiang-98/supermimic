@@ -9,7 +9,7 @@ import torch
 from supermimic.belief import BeliefState, GaussianStatePrior
 from supermimic.belief_provider import BeliefProvider, FixedBeliefPrior
 from supermimic.estimator import LieBeliefFilter
-from supermimic.models import Dynamics, MultiEncoderAE, ProcessNoiseConfig
+from supermimic.models import Dynamics, ProcessNoiseConfig
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.runners.supermimic_runner import InputStagePolicy, build_actor
 from supermimic.utils.lie_state import LieState, local_error
@@ -17,7 +17,7 @@ from tests.test_estimator_runner import _build_current, _PhysicalEnv, _runner
 from tests.test_estimator_world_model_env import BATCH, HISTORY, _batch, _env
 
 
-def setup_env(group="C"):
+def setup_env(group="belief"):
   torch.manual_seed(17)
   env = _env(group)
   env.dynamics = Dynamics(
@@ -36,17 +36,30 @@ def setup_env(group="C"):
   mean = LieState.from_full(batch["state"])
   belief = BeliefState(mean, torch.eye(70).expand(BATCH, 70, 70).clone() * 0.005)
   sensor = torch.cat([estimator.observation(mean), batch["prev_action"]], -1)
-  batch["sensor_window"] = sensor[:, None].expand(-1, HISTORY, -1).clone()
+  batch["sensor_window"] = (
+    torch.cat((sensor, sensor.new_zeros(BATCH, 9)), -1)[:, None]
+    .expand(-1, HISTORY, -1)
+    .clone()
+  )
   batch["actor_obs"] = sensor
   env.posterior_provider = BeliefProvider(estimator, differentiable=True)
   record = batch.exclude("sensor_window", "pad_mask").clone()
   record["episode_id"] = torch.arange(BATCH)
   record["time_index"] = torch.zeros(BATCH, dtype=torch.long)
+  record["tracking_error"] = batch["sensor_window"][:, -1, 93:].clone()
   record["action"] = batch["prev_action"]
   record["terminated"] = record["truncated"] = torch.zeros(BATCH, dtype=torch.bool)
   schema = {key: FieldSpec(tuple(v.shape[1:]), v.dtype) for key, v in record.items()}
   env.replay_buffer = ReplayBuffer(schema, 4, BATCH)
-  env.replay_buffer.insert(record, head_priors=(record["episode_id"], belief))
+  posterior = None
+  if group == "gt":
+    env.replay_buffer.enable_posterior_cache(1, HISTORY)
+    posterior = env.replay_buffer.posterior_cache.capture(
+      env.replay_buffer, belief, env.dynamics.model_revision
+    )
+  env.replay_buffer.insert(
+    record, head_priors=(record["episode_id"], belief), posterior=posterior
+  )
   env.replay_buffer.finish_collection_round()
   return env, batch, belief
 
@@ -251,7 +264,7 @@ def test_mutating_explicit_noise_preserves_samples_and_gradients_on_retry(monkey
       obs, reward, _, _ = env.step(
         action, process_noise=process, measurement_noise=sensor
       )
-    objective = reward.sum() + obs["goal_motion"].square().mean()
+    objective = reward.sum() + obs["history"][:, -1].square().mean()
     return objective.detach(), torch.autograd.grad(objective, (action, process, sensor))
 
   expected, expected_grads = rollout(False)
@@ -291,18 +304,9 @@ def test_nonfinite_imagined_results_do_not_poison_retry(monkeypatch):
 def test_two_step_fixed_noise_policy_gradient_and_covariance_sensitivity():
   env, batch, belief = setup_env()
   env.dynamics.requires_grad_(False)
-  actor = MultiEncoderAE(
-    93,
-    29,
-    env.task_specs,
-    {"motion": 1.0},
-    8,
-    (16, 8),
-    0.0,
-    HISTORY,
-    uncertainty_dim=450,
-    film_hidden_dims=(12, 8),
-  ).eval()
+  from tests.test_estimator_world_model_env import tracking_actor
+
+  actor = tracking_actor(env).eval()
   # Exercise upstream covariance after the prescribed zero-output init stage.
   with torch.no_grad():
     actor.film[-1].weight.normal_(std=0.01)
@@ -406,8 +410,16 @@ def test_real_runner_failure_before_action_retries_and_keeps_model_snapshot(
   assert runner.replay_buffer.num_transitions == 2  # One batched record per step.
 
 
-@pytest.mark.parametrize("change", ["model", "context"])
-def test_cached_collector_posterior_checks_version_and_context(change):
+@pytest.mark.parametrize(
+  "change,error",
+  [
+    ("model", "Cached posterior"),
+    ("context", "Cached posterior"),
+    ("joint_write", "Collection provider"),
+    ("joint_replace", "Collection provider"),
+  ],
+)
+def test_cached_collector_posterior_checks_configuration(change, error):
   runner = _runner()
   env, _, prior = setup_env()
   runner.cfg.process_noise = env.dynamics.process_noise_config
@@ -419,9 +431,15 @@ def test_cached_collector_posterior_checks_version_and_context(change):
   if change == "model":
     with torch.no_grad():
       runner._dynamics.state_normalizer._mean.add_(0.01)
-  else:
+  elif change == "context":
     runner.posterior_provider.state.context.add_(0.01)
-  with pytest.raises(ValueError, match="Cached posterior"):
+  elif change == "joint_write":
+    runner.posterior_provider.estimator.default_joint_pos.add_(0.01)
+  else:
+    runner._representation._default_joint_pos = (
+      runner._representation._default_joint_pos + 0.01
+    )
+  with pytest.raises(ValueError, match=error):
     _build_current(runner)
 
 
@@ -438,14 +456,14 @@ def test_imagined_provider_rejects_mismatched_measurement_definition():
 
 @pytest.mark.parametrize("ready_flag", [False, True])
 def test_runner_reads_matching_restored_frame_directly_from_provider(ready_flag):
-  runner = _runner("B")
-  env, batch, prior = setup_env("B")
+  runner = _runner("mean")
+  env, batch, prior = setup_env("mean")
   runner.cfg.process_noise = env.dynamics.process_noise_config
   runner._dynamics = env.dynamics
   real, _ = runner.configure_belief_filter(FixedBeliefPrior(prior))
   runner._episode_id = torch.arange(BATCH)
   runner._time_index = torch.zeros_like(runner._episode_id)
-  before = _build_current(runner)["goal_motion"]
+  before = _build_current(runner)["history"]
   saved = real.state_dict()
   saved["mean"][:, 9] += 2  # First position channel after the packed rotation.
   real.load_state_dict(saved)
@@ -453,7 +471,7 @@ def test_runner_reads_matching_restored_frame_directly_from_provider(ready_flag)
     ready_flag  # Only the legacy injection adapter may consult this flag.
   )
   state = real.state
-  after = _build_current(runner)["goal_motion"]
+  after = _build_current(runner)["history"]
   assert real.state is state
   assert (before - after).abs().max() > 1
   assert runner._current_posterior is None
@@ -516,7 +534,9 @@ def test_keyed_rebuild_uses_latest_weights_and_exact_retained_prefix():
   obs = env.reset(episode_id=ids, segment_time=0)
   assert torch.equal(env.posterior_provider.state.time_index, torch.zeros_like(ids))
   oldest = buffer._storage["actor_obs"][ids, 1]
-  assert torch.equal(obs["history"], oldest[:, None].expand_as(obs["history"]))
+  assert torch.equal(
+    obs["history"][..., :93], oldest[:, None].expand_as(obs["history"][..., :93])
+  )
   assert torch.equal(env._segment_start_time, torch.ones_like(ids))
 
 
@@ -580,7 +600,7 @@ def test_training_segments_follow_overwrites_and_independent_resets(monkeypatch)
       Mock(side_effect=[torch.tensor([0, 1, 1]), torch.tensor([1, 3, 0])]),
     )
     window, padded = buffer.sample_causal(HISTORY, BATCH)
-  assert torch.equal(window["actor_obs"], obs["history"])
+  assert torch.equal(window["actor_obs"], obs["history"][..., :93])
   assert torch.equal(padded.sum(-1), HISTORY - 1 - target)
   state = env.posterior_provider.state
   assert state.time_index.tolist() == [1, 2, 0]
@@ -604,7 +624,7 @@ def test_training_segments_follow_overwrites_and_independent_resets(monkeypatch)
     history = frames["actor_obs"][
       (torch.arange(HISTORY) + t + 1 - HISTORY).clamp_min(0)
     ]
-    assert torch.equal(obs["history"][row], history)
+    assert torch.equal(obs["history"][row, :, :93], history)
   # An unavailable physical target cannot replace the current rollout.
   with pytest.raises(ValueError, match="unavailable"):
     env.reset(episode_id=episodes, time_index=0)

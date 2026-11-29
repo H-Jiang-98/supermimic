@@ -15,10 +15,10 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict
 
-from supermimic.belief import GaussianStatePrior
-from supermimic.belief_provider import BeliefProvider
+from supermimic.belief_provider import BeliefProvider, PreparedBelief
+from supermimic.collection_observations import CollectionObservations
 from supermimic.estimator import LieBeliefFilter
-from supermimic.estimator_inputs import build_actor_features
+from supermimic.estimator_inputs import build_actor_features, v8_tracking_frame
 from supermimic.runners.run_config import (
   load_runner_cfg,
   validate_eit_checkpoint_contract,
@@ -43,14 +43,12 @@ def load_hashed_checkpoint(path: Path, device):
     return torch.load(stream, map_location=device, weights_only=True), digest
 
 
-def evaluation_config(saved: dict, *, v8_tracking=False) -> SuperMimicRunnerCfg:
+def evaluation_config(saved: dict) -> SuperMimicRunnerCfg:
   """Decode a complete EIT checkpoint without importing training state."""
-  validate_eit_checkpoint_contract(saved, for_inference=True)
+  validate_eit_checkpoint_contract(saved)
   cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
   if cfg.estimator_inputs is None or cfg.process_noise is None:
     raise ValueError("EIT evaluation requires estimator inputs and process noise")
-  if cfg.estimator_inputs.v8 and not v8_tracking:
-    raise ValueError("Use eval_eit_tracking_v8 for v8 tracking evaluation")
   cfg.estimator_inputs = replace(cfg.estimator_inputs, mode="eval")
   cfg.policy.noise = 0.0
   cfg.wandb_run_path = None
@@ -66,7 +64,7 @@ def load_evaluation_models(env, cfg, saved: dict, device: str):
   physics. Call the adapter's reset after the final evaluation reset or clip seek.
   Motion identity is deliberately not a weight compatibility constraint here.
   """
-  validate_eit_checkpoint_contract(saved, for_inference=True)
+  validate_eit_checkpoint_contract(saved)
   if cfg.estimator_inputs is None or cfg.estimator_inputs.mode != "eval":
     raise ValueError("Evaluation models require estimator_inputs.mode='eval'")
   wm = build_world_model(cfg, env, device)
@@ -117,8 +115,8 @@ class EITPolicyAdapter:
     ):
       raise ValueError("Adapter estimator settings disagree with runner configuration")
     self.env, self.actor, self.wm, self.cfg = env, actor, wm, cfg
-    if truth_actor and cfg.estimator_inputs.group != "A":
-      raise ValueError("Truth-input diagnostics require group A")
+    if truth_actor and cfg.estimator_inputs.group != "gt":
+      raise ValueError("Truth-input diagnostics require the gt policy")
     self.actor_inputs = (
       replace(cfg.estimator_inputs, mode="train")
       if truth_actor
@@ -144,6 +142,8 @@ class EITPolicyAdapter:
     self._lower, self._upper = normalized_action_limits(
       env, wm.num_actions, device=self.device
     )
+    self.sensors = CollectionObservations(cfg, self.device, torch.initial_seed())
+    self._packet = self._gt_noise = self._sensor = None
     self.history: torch.Tensor | None = None
     self.episode_id: torch.Tensor | None = None
     self.time_index: torch.Tensor | None = None
@@ -183,7 +183,8 @@ class EITPolicyAdapter:
       current = self._observation(obs)
       sensor = self.wm.representation.add_proprio_noise(current["actor"])
       self.provider.clear()
-      self.history = sensor[:, None].repeat(1, self.cfg.history_length, 1)
+      self._sensor, self.history = sensor, None
+      self._packet = self._gt_noise = None
       slots = torch.arange(self.num_envs, device=self.device)
       self.episode_id = (
         slots if self.episode_id is None else self.episode_id + self.num_envs
@@ -201,13 +202,34 @@ class EITPolicyAdapter:
       current = self._observation(obs)
       if any(not torch.equal(current[key], self._obs[key]) for key in current.keys()):
         raise ValueError("New observation requires advance() or reset() before act()")
-    assert self._obs is not None and self.history is not None
+    assert self._obs is not None and self._sensor is not None
     assert self._reset_mask is not None
     with self._phase("filter_and_jacobian"):
       representation = self.wm.representation
       context = self.wm.sim_context.read(self.env.unwrapped)
-      # Even a cached action requires the same model and calibrated context.
-      belief = self.provider.lookup(self.episode_id, self.time_index, context)
+      full = self._obs["full_state"]
+      truth = LieState.from_rep(
+        representation.extract_aux_state(full), representation.represent(full)
+      )
+      if self._packet is None:
+        self._packet = self.sensors.packet(
+          truth, self._reset_mask, self.time_index, representation.dt
+        )
+      prepared = self.provider.prepare(
+        reuse_committed=True,
+        measurement=self._sensor[:, :64],
+        previous_action=self._sensor[:, 64:],
+        reset_mask=self._reset_mask,
+        context=context,
+        episode_id=self.episode_id,
+        time_index=self.time_index,
+        reset_truth=truth.index,
+        **self.sensors.filter_inputs(self._packet),
+      )
+      candidate = prepared if isinstance(prepared, PreparedBelief) else None
+      belief = (
+        prepared.state.belief if isinstance(prepared, PreparedBelief) else prepared
+      )
       alignment = self.command.reference_alignment
       reference_key = (
         self.command.time_steps,
@@ -216,7 +238,7 @@ class EITPolicyAdapter:
       )
       if (
         self._actions is not None
-        and belief is not None
+        and candidate is None
         and self._reference_key is not None
         and all(
           torch.equal(value, previous)
@@ -224,29 +246,6 @@ class EITPolicyAdapter:
         )
       ):
         return self._actions.clone()
-      state = self._obs["full_state"]
-      rep, aux = (
-        representation.represent(state),
-        representation.extract_aux_state(state),
-      )
-      candidate = None
-      if belief is None:
-        sensor = self.history[:, -1]
-        candidate = self.provider.prepare(
-          measurement=sensor[:, :64],
-          previous_action=sensor[:, 64:],
-          reset_mask=self._reset_mask,
-          context=context,
-          episode_id=self.episode_id,
-          time_index=self.time_index,
-          reset_truth=(
-            LieState.from_rep(aux[self._reset_mask], rep[self._reset_mask])
-            if isinstance(self.provider.prior_factory, GaussianStatePrior)
-            and self._reset_mask.any()
-            else None
-          ),
-        )
-        belief = candidate.state.belief
     # Scrubbing the reference changes goals, not the physical measured frame.
     # Reuse Q for that frame instead of fusing the same measurement a second time.
     with self._phase("features"):
@@ -255,15 +254,24 @@ class EITPolicyAdapter:
         self.command.time_steps,
         self.command.reference_alignment,
       )
-      goal, uncertainty = build_actor_features(
-        self.actor_inputs,
-        representation.true_rpv(aux, rep),
-        belief.to_actor_input(),
-        reference,
-        context,
+      posterior = belief.to_actor_input()
+      goal, uncertainty = build_actor_features(self.actor_inputs, posterior, reference)
+      if not self.actor_inputs.uses_posterior and self._gt_noise is None:
+        self._gt_noise = self.sensors.gt_noise(truth.position)
+      frame = v8_tracking_frame(
+        self._sensor, truth, posterior, reference, self.actor_inputs, self._gt_noise
       )
+      if self.history is None:
+        history = frame[:, None].repeat(1, self.cfg.history_length, 1)
+      else:
+        prefix = self.history[:, 1:] if self._actions is None else self.history[:, :-1]
+        history = torch.where(
+          self._reset_mask[:, None, None],
+          frame[:, None],
+          torch.cat((prefix, frame[:, None]), 1),
+        )
       inputs = build_actor_obs_td(
-        {"motion": goal}, self.history, task_uncertainty=uncertainty
+        {"motion": goal}, history, task_uncertainty=uncertainty
       )
     with self._phase("actor"):
       raw_actions = self.actor_backend(inputs)
@@ -273,6 +281,7 @@ class EITPolicyAdapter:
         raise ValueError("EIT actor produced non-finite actions")
       if candidate is not None:
         self.provider.commit(candidate)
+      self.history = history
       self.last_inputs = inputs.detach().clone()
       self._actions = actions.detach().clone()
       self._reference_key = tuple(value.clone() for value in reference_key)
@@ -288,8 +297,8 @@ class EITPolicyAdapter:
         raise ValueError("dones must match the environment batch and device")
       reset = dones.bool()
       sensor = self.wm.representation.add_proprio_noise(current["actor"])
-      shifted = torch.cat((self.history[:, 1:], sensor[:, None]), dim=1)
-      self.history = torch.where(reset[:, None, None], sensor[:, None], shifted)
+      self._sensor = sensor
+      self._packet = self._gt_noise = None
       self.episode_id = self.episode_id + self.num_envs * reset.long()
       self.time_index = torch.where(reset, 0, self.time_index + 1)
       self._reset_mask = reset.clone()

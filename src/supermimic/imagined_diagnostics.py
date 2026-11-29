@@ -12,6 +12,7 @@ from tensordict import TensorDict
 
 from supermimic.belief import BeliefState
 from supermimic.belief_provider import BeliefProvider
+from supermimic.collection_observations import fuse_recorded_packet
 from supermimic.critic_inputs import CriticInputConfig
 from supermimic.envs.multi_task_world_model_env import MultiTaskWorldModelEnv
 from supermimic.envs.world_model_env import BeliefRolloutStart
@@ -25,7 +26,7 @@ from supermimic.scripts.train_utils import create_env
 from supermimic.utils.lie_state import LieState
 
 
-def _head(ep, env, estimator, motion_digest):
+def _head(ep, env, estimator, motion_digest, external_std):
   device = env.device
   ids = torch.tensor([ep["env_id"]], device=device)
   sensor = ep["sensor"][:1].to(device)
@@ -34,7 +35,7 @@ def _head(ep, env, estimator, motion_digest):
       "state": ep["full_state"][:1],
       "sensor_window": sensor[:, None].repeat(1, 5, 1),
       "sim_ctx": ep["sim_ctx"][:1],
-      "prev_action": sensor[:, 64:],
+      "prev_action": sensor[:, 64:93],
       "alignment_rotation": ep["alignment_rotation"][None],
       "alignment_translation": ep["alignment_translation"][None],
       "motion_time": torch.tensor([ep["start_frame"]]),
@@ -50,10 +51,11 @@ def _head(ep, env, estimator, motion_digest):
     ep["prior_covariance"][None].to(device),
   )
   belief = estimator.correct(prior, sensor[:, :64])
+  belief = fuse_recorded_packet(estimator, belief, ep, slice(0, 1), external_std)
   return BeliefRolloutStart(
     batch,
     belief,
-    env.dynamics.model_version,
+    env._policy_model_version(),
     env.replay_buffer,
     env.replay_buffer.insert_count,
     motion_digest,
@@ -206,14 +208,14 @@ def compare_episode_heads(
     digest,
   ):
     generator = torch.Generator(device=device).manual_seed(seed)
-    actor_source = "truth" if cfg.estimator_inputs.group == "A" else "posterior"
+    actor_source = "truth" if cfg.estimator_inputs.group == "gt" else "posterior"
     same_policy = actor_source == record["actor_state_source"]
     rows = []
     with imagined.readonly_policy_motion():
       for ep, physical in zip(
         record["episodes"], critic_scores["episodes"], strict=True
       ):
-        start = _head(ep, imagined, estimator, digest)
+        start = _head(ep, imagined, estimator, digest, record["external_std"])
         values = _rollout(
           actor, imagined, start, horizon, samples, critic_scores["gamma"], generator
         )
@@ -274,7 +276,10 @@ def episode_head_actor_gradients(
     generator = torch.Generator(device=device).manual_seed(seed)
     with torch.no_grad(), imagined.readonly_policy_motion():
       starts = BeliefRolloutStart.cat(
-        [_head(ep, imagined, estimator, digest) for ep in selected]
+        [
+          _head(ep, imagined, estimator, digest, record["external_std"])
+          for ep in selected
+        ]
       )
       parameter = next(actor.parameters())
       noises = [
@@ -295,6 +300,8 @@ def episode_head_actor_gradients(
     "start_source": "independent_recorded_episode_heads",
     "episode_ids": [ep["env_id"] for ep in selected],
     "start_frames": [ep["start_frame"] for ep in selected],
-    "actor_state_source": "truth" if cfg.estimator_inputs.group == "A" else "posterior",
+    "actor_state_source": "truth"
+    if cfg.estimator_inputs.group == "gt"
+    else "posterior",
     **result,
   }

@@ -27,7 +27,7 @@ ROUTES = {
 
 
 class HeadingObservations:
-  def __init__(self, scenarios, steps, hz, dt, device):
+  def __init__(self, scenarios, steps, hz, dt, device, xy_std=None):
     def generator(sha, seed, purpose):
       return torch.Generator().manual_seed(scenario_seed(0, sha, seed, purpose))
 
@@ -45,6 +45,15 @@ class HeadingObservations:
           :, :9
         ].contiguous()
       )
+    self.xy_std = xy_std
+    if xy_std is not None:
+      self.xy_noise = torch.stack(
+        [
+          torch.randn(steps, 16, generator=generator(sha, seed, "xy-noise"))[:, :2]
+          for sha, seed in scenarios
+        ],
+        dim=1,
+      ).to(device)
     phase = torch.stack(phases).to(device)
     t = torch.arange(steps, device=device)[:, None]
     self.valid = (t * dt * hz + phase).floor() > ((t - 1) * dt * hz + phase).floor()
@@ -52,18 +61,45 @@ class HeadingObservations:
     self.gt_noise = torch.stack(perturbations, dim=1).to(device)
 
   def correct(
-    self, estimator, belief, bad, truth, active, frame, noise_ids, std, applied=None
+    self,
+    estimator,
+    belief,
+    bad,
+    truth,
+    active,
+    frame,
+    noise_ids,
+    std,
+    applied=None,
+    xy_applied=None,
   ):
     valid = self.valid[frame, noise_ids] & active & ~bad
     yaw, usable = heading_measurement(
       truth.rotation, std * self.noise[frame, noise_ids]
     )
-    ids = (valid & usable).nonzero().flatten()
-    if not len(ids):
-      return belief, bad
-    corrected, fused = estimator.correct_heading(
-      belief.index(ids), yaw[ids], std, return_applied=True
-    )
+    if self.xy_std is None:
+      ids = (valid & usable).nonzero().flatten()
+      if not len(ids):
+        return belief, bad
+      corrected, fused = estimator.correct_heading(
+        belief.index(ids), yaw[ids], std, return_applied=True
+      )
+    else:
+      xy = truth.position[:, :2] + self.xy_std * self.xy_noise[frame, noise_ids]
+      xy_valid = torch.isfinite(xy).all(-1)
+      ids = (valid & (usable | xy_valid)).nonzero().flatten()
+      if not len(ids):
+        return belief, bad
+      corrected, xy_used, fused = estimator.correct_planar_kernel(
+        belief.index(ids),
+        xy[ids],
+        yaw[ids],
+        xy_valid[ids],
+        usable[ids],
+        xy.new_tensor([self.xy_std, self.xy_std, std]),
+      )
+      if xy_applied is not None:
+        xy_applied[ids] = xy_used
     if applied is not None:
       applied[ids] = fused
     bad[ids] |= belief_invalid(corrected)
@@ -83,7 +119,6 @@ class HeadingObservations:
 
 class TrackingV8Runtime(NominalRuntime):
   routes = ROUTES
-  v8_tracking = True
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)

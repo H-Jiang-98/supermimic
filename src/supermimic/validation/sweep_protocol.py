@@ -33,24 +33,3 @@ def condition_manifest(base, name, pilot=False):
       raise ValueError("Pilot requires both the walk and fall/get-up clips")
   manifest["identity"] = digest(manifest)
   return manifest
-
-
-def load_models(config, base, device):
-  from supermimic.runners.eit_inference import evaluation_config, load_hashed_checkpoint
-
-  saved = {}
-  for key, path in config.items():
-    checkpoint, sha = load_hashed_checkpoint(path, device)
-    expected = base["checkpoints"][key]
-    inputs = evaluation_config(checkpoint).estimator_inputs
-    if (
-      sha != expected["sha256"]
-      or checkpoint["collected_steps"] != expected["collected_steps"]
-      or checkpoint["training_seed"] != expected["training_seed"]
-      or inputs is None
-      or inputs.group != key
-      or not inputs.residual_actor
-    ):
-      raise ValueError(f"Checkpoint does not match the frozen nominal study: {path}")
-    saved[key] = checkpoint
-  return saved

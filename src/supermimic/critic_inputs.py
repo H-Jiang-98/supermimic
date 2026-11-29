@@ -10,59 +10,43 @@ import torch
 from torch import nn
 
 from supermimic.belief import BeliefState
-from supermimic.eit_methods import BASELINES, LOCAL_METHODS, EstimatorGroup
+from supermimic.eit_methods import (
+  METHODS,
+  POLICY_VERSIONS,
+  EstimatorGroup,
+  PolicyVersion,
+)
 from supermimic.estimator_inputs import covariance_encoding_constants
 from supermimic.local_control import (
   GOAL_DIM,
-  LOCAL_DIM,
-  VECH_DIM,
-  local_covariance_features,
-  local_state,
   root_tracking_error,
 )
 from supermimic.models import _CudaGraphNormalization, build_mlp
 from supermimic.utils.lie_state import TANGENT_VERSION, LieState
 from supermimic.utils.validation import check_covariance, validate_state_dict
 
-CRITIC_INPUT_VERSION = "eit_se3_critic_v4"
-V8_CRITIC_INPUT_VERSION = "eit_tracking_critic_v8"
-COMMON_DIM = 1233
-MEAN_DIM = 12
-COVARIANCE_DIM = 45
+CRITIC_INPUT_VERSION = "eit_tracking_critic_v8"
+RPV_COVARIANCE_ENCODING = "rpv9_log_std_corr_v1"
 
 
 @dataclass(frozen=True)
 class CriticInputConfig:
-  group: EstimatorGroup = "B"
-  version: str | None = None
-  policy_version: str = "v7"
+  group: EstimatorGroup = "mean"
+  version: str = CRITIC_INPUT_VERSION
+  policy_version: PolicyVersion = "v9"
   tangent_version: str = TANGENT_VERSION
-  covariance_encoding: str | None = None
+  covariance_encoding: str = RPV_COVARIANCE_ENCODING
   covariance_scales: tuple[float, ...] = (1.0,) * 3  # theta, rho, nu
   mean_scales: tuple[float, ...] = (1.0,) * 2  # position, velocity; rot6d is unitless
   epsilon_std: float = 1e-6
 
   def __post_init__(self):
-    if self.group not in ("A", "B", "C", *LOCAL_METHODS):
-      raise ValueError(f"Unknown critic group: {self.group}")
-    if self.policy_version not in ("v7", "v8") or (
-      self.v8 and self.group not in ("gt", "mean", "belief")
-    ):
+    if self.policy_version not in POLICY_VERSIONS or self.group not in METHODS:
       raise ValueError("Unsupported critic policy version/group")
-    expected_version = V8_CRITIC_INPUT_VERSION if self.v8 else CRITIC_INPUT_VERSION
-    if self.version is None:
-      object.__setattr__(self, "version", expected_version)
-    encoding = (
-      "local68_raw_vech_v1"
-      if self.local_control and not self.v8
-      else "rpv9_log_std_corr_v1"
-    )
-    if self.covariance_encoding is None:
-      object.__setattr__(self, "covariance_encoding", encoding)
     if (
-      self.version != expected_version
+      self.version != CRITIC_INPUT_VERSION
       or self.tangent_version != TANGENT_VERSION
-      or self.covariance_encoding != encoding
+      or self.covariance_encoding != RPV_COVARIANCE_ENCODING
     ):
       raise ValueError("Unsupported critic input/covariance version")
     for name, length in (("covariance_scales", 3), ("mean_scales", 2)):
@@ -72,36 +56,18 @@ class CriticInputConfig:
     if not math.isfinite(self.epsilon_std) or self.epsilon_std <= 0:
       raise ValueError("epsilon_std must be finite and positive")
 
-  @property
-  def v8(self):
-    return self.policy_version == "v8"
-
   def to_dict(self):
-    result = asdict(self)
-    if not self.v8:
-      result.pop("policy_version")
-    return result
-
-  @property
-  def local_control(self):
-    return self.group in LOCAL_METHODS
+    return asdict(self)
 
   def input_dim(self, context_dim: int) -> int:
     if type(context_dim) is not int or context_dim < 0:
       raise ValueError("context_dim must be a nonnegative integer")
-    if self.v8:
-      return 68 + GOAL_DIM + 3 + 465 + (0 if self.group == "gt" else 54)
-    if self.local_control:
-      common = 68 + GOAL_DIM + 3 + 465 + context_dim
-      return common if self.group in BASELINES else common + LOCAL_DIM + VECH_DIM
-    return (
-      COMMON_DIM + context_dim + (0 if self.group == "A" else MEAN_DIM + COVARIANCE_DIM)
-    )
+    return 68 + GOAL_DIM + 3 + 465 + (0 if self.group == "gt" else 54)
 
 
 def _config(config: CriticInputConfig | None, group: str | None):
   if config is None:
-    return CriticInputConfig(group="B" if group is None else group)
+    return CriticInputConfig(group="mean" if group is None else group)
   if group is not None and config.group != group:
     raise ValueError("Critic group and input configuration disagree")
   return config
@@ -130,7 +96,7 @@ def critic_feature_constants(reference, config):
   )
   floor = reference.new_tensor(config.epsilon_std).square()
   mean_scale = reference.new_tensor(
-    [1.0] * (3 if config.v8 else 6) + [s for s in config.mean_scales for _ in range(3)]
+    [1.0] * 3 + [s for s in config.mean_scales for _ in range(3)]
   )
   if not (
     torch.isfinite(mean_scale).all()
@@ -179,10 +145,9 @@ def build_critic_features(
 ) -> torch.Tensor:
   """Build raw critic features; the caller verifies provider frame identity.
 
-  History contains five frames, oldest first,
-  with the actually executed previous action in each frame's final 29 channels.
-  Validate the provider's complete belief, then project only RPV into B/C inputs.
-  Marginal extraction preserves the rollout graph and never conditions on truth.
+  Each 102-channel frame contains proprioception, the previous executed action
+  and nine tracking errors. The critic uses the first 93 channels from each
+  frame and derives its tracking features from the current state and belief.
   """
   cfg = _config(config, group)
   truth.validate()
@@ -190,8 +155,8 @@ def build_critic_features(
   if sim_ctx.ndim != len(batch) + 1 or sim_ctx.shape[:-1] != batch:
     raise ValueError("Critic context must match truth batch shape")
   for name, value, shape in (
-    ("goal", true_goal, (*batch, GOAL_DIM + 3 if cfg.local_control else 700)),
-    ("history", history, (*batch, 5, 102 if cfg.v8 else 93)),
+    ("goal", true_goal, (*batch, GOAL_DIM + 3)),
+    ("history", history, (*batch, 5, 102)),
     ("context", sim_ctx, (*batch, sim_ctx.shape[-1])),
   ):
     if (
@@ -201,9 +166,9 @@ def build_critic_features(
       or not torch.isfinite(value).all()
     ):
       raise ValueError(f"Invalid critic {name} shape, dtype, device or values")
-  if cfg.group not in ("A", *BASELINES):
+  if cfg.group != "gt":
     if not isinstance(belief, BeliefState):
-      raise ValueError("B/C critic requires a complete BeliefState")
+      raise ValueError("Tracking critic requires a complete BeliefState")
     belief.validate_structure()
     mean = belief.mean
     if (
@@ -224,10 +189,7 @@ def build_critic_features(
     sim_ctx,
     belief,
     group=cfg.group,
-    constants=critic_feature_constants(history, cfg)
-    if cfg.group in ("B", "C") or cfg.v8
-    else None,
-    policy_version=cfg.policy_version,
+    constants=critic_feature_constants(history, cfg) if cfg.group != "gt" else None,
   )
   if not torch.isfinite(features).all():
     raise ValueError("Critic encoding produced non-finite features")
@@ -243,55 +205,18 @@ def build_critic_features_kernel(
   *,
   group,
   constants,
-  actor_condition=None,
-  policy_version="v7",
 ):
-  """Trusted tensor encoding; belief marginals come from covariance factors."""
-  if policy_version == "v8":
-    # Stored actor errors are method-dependent and must never enter the GT critic.
-    pieces = [critic_state_features(truth), true_goal, history[..., :93].flatten(-2)]
-    if group != "gt":
-      mean = belief.mean
-      error = root_tracking_error(
-        truth, mean.rotation, mean.position, mean.world_velocity
-      )
-      pieces.extend(
-        (
-          error / constants[-1],
-          encode_rpv_covariance_kernel(belief.covariance_rpv, constants),
-        )
-      )
-    return torch.cat(pieces, -1)
-  pieces = [critic_state_features(truth), true_goal, history.flatten(-2), sim_ctx]
-  if group in ("mean", "belief"):
-    if actor_condition is None:
-      pieces.extend(
-        (
-          local_state(belief.mean),
-          local_covariance_features(belief.mean, belief.covariance_sqrt),
-        )
-      )
-    else:
-      pieces.extend(
-        (actor_condition[..., :LOCAL_DIM], actor_condition[..., -(VECH_DIM + 29) : -29])
-      )
-  elif group in ("B", "C"):
+  """Encode privileged tracking inputs from the current state and belief."""
+  # Stored actor errors are method-dependent and must never enter the GT critic.
+  pieces = [critic_state_features(truth), true_goal, history[..., :93].flatten(-2)]
+  if group != "gt":
     mean = belief.mean
-    inverse = truth.rotation.mT
-    rotation = inverse @ mean.rotation
-    mean_features = torch.cat(
-      (
-        rotation[..., :2].flatten(-2),
-        (inverse @ (mean.position - truth.position).unsqueeze(-1)).squeeze(-1),
-        (inverse @ (mean.world_velocity - truth.world_velocity).unsqueeze(-1)).squeeze(
-          -1
-        ),
-      ),
-      -1,
+    error = root_tracking_error(
+      truth, mean.rotation, mean.position, mean.world_velocity
     )
     pieces.extend(
       (
-        mean_features / constants[-1],
+        error / constants[-1],
         encode_rpv_covariance_kernel(belief.covariance_rpv, constants),
       )
     )
@@ -319,7 +244,7 @@ class BeliefCritic(nn.Module):
       raise ValueError("Critic hidden dimensions must be positive integers")
     self.input_dim = self.config.input_dim(context_dim)
     self.state_normalizer = _CudaGraphNormalization(68)
-    self.goal_dim = GOAL_DIM + 3 if self.config.local_control else 700
+    self.goal_dim = GOAL_DIM + 3
     self.goal_normalizer = _CudaGraphNormalization(self.goal_dim)
     self.history_normalizer = _CudaGraphNormalization(93)
     self.mlp = build_mlp(self.input_dim, self.hidden_dims, 1)

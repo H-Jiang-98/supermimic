@@ -1,4 +1,4 @@
-"""Versioned full-state Gaussian belief; actor views are explicit marginals."""
+"""Versioned full-state Gaussian belief with a shared square-root actor view."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from supermimic.estimator_inputs import PosteriorInput, RpvState
+from supermimic.estimator_inputs import PosteriorInput
 from supermimic.utils.lie_state import (
   STATE_LAYOUT_VERSION,
   TANGENT_DIM,
@@ -99,12 +99,7 @@ class BeliefState:
     )
 
   def to_actor_input(self) -> PosteriorInput:
-    return PosteriorInput(
-      RpvState(self.mean.rotation, self.mean.position, self.mean.world_velocity),
-      self.covariance_rpv,
-      self.mean,
-      self.covariance_sqrt,
-    )
+    return PosteriorInput(self.mean, self.covariance_sqrt)
 
   @property
   def covariance_rtol(self) -> float:
@@ -143,7 +138,7 @@ class BeliefState:
 
 
 def to_actor_input(belief: BeliefState) -> PosteriorInput:
-  """Project the full posterior to the actor's RPV marginal, never condition it."""
+  """Share the posterior state and factor with the tracking actor."""
   return belief.to_actor_input()
 
 

@@ -9,24 +9,16 @@ import torch
 
 from supermimic.estimator_inputs import (
   EITInputConfig,
-  EpisodeAlignment,
   GaussianMeasurementConfig,
-  PosteriorInput,
   ReferenceWindow,
   RpvState,
   _measurement_tensors,
   apply_alignment,
-  build_actor_critic_goals,
-  build_actor_features,
-  build_motion_goal,
   create_episode_alignment,
   encode_covariance,
-  extract_rpv_covariance,
   sample_proprio,
-  skew,
-  task_error_covariance,
-  task_error_jacobian,
 )
+from supermimic.utils.lie_state import skew
 
 
 def _inputs(batch=2, dtype=torch.float64):
@@ -50,54 +42,30 @@ def _inputs(batch=2, dtype=torch.float64):
   return state, reference, covariance
 
 
-def _perturb(state, delta):
-  """Independent SE_2(3) exponential, not the Jacobian under test."""
-  algebra = delta.new_zeros(*delta.shape[:-1], 5, 5)
-  algebra[..., :3, :3] = skew(delta[..., :3])
-  algebra[..., :3, 3] = delta[..., 3:6]
-  algebra[..., :3, 4] = delta[..., 6:9]
-  exponential = torch.matrix_exp(algebra)
-  return RpvState(
-    state.rotation @ exponential[..., :3, :3],
-    state.position + (state.rotation @ exponential[..., :3, 3:4]).squeeze(-1),
-    state.velocity + (state.rotation @ exponential[..., :3, 4:5]).squeeze(-1),
-  )
-
-
-def _orientation_residual(state, perturbed, reference):
-  base = state.rotation.transpose(-1, -2)[:, None] @ reference.rotation
-  moved = perturbed.rotation.transpose(-1, -2)[:, None] @ reference.rotation
-  relative = moved @ base.transpose(-1, -2)
-  vector = (
-    torch.stack(
-      (
-        relative[..., 2, 1] - relative[..., 1, 2],
-        relative[..., 0, 2] - relative[..., 2, 0],
-        relative[..., 1, 0] - relative[..., 0, 1],
-      ),
-      dim=-1,
-    )
-    * 0.5
-  )
-  sine = vector.norm(dim=-1, keepdim=True)
-  cosine = (relative.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True) - 1) * 0.5
-  angle = torch.atan2(sine, cosine)
-  return vector * (angle / sine.clamp_min(1e-30))
-
-
 def test_config_roundtrip_and_permissions():
-  for group in ("A", "B", "C"):
+  for group in ("gt", "mean", "belief"):
     config = EITInputConfig(group=group)
     restored = EITInputConfig.from_dict(json.loads(json.dumps(config.to_dict())))
     assert restored == config
-    assert config.uses_posterior == (group != "A")
-    assert config.uses_uncertainty == (group == "C")
-    assert config.critic_uses_belief == (group != "A")
+    assert config.uses_posterior == (group != "gt")
+    assert config.uses_uncertainty == (group == "belief")
+    assert config.critic_uses_belief == (group != "gt")
     assert replace(config, mode="eval").uses_posterior
   with pytest.raises(ValueError, match="version"):
     EITInputConfig.from_dict({"group": "A"})
   with pytest.raises(ValueError, match="version"):
     EITInputConfig(version="old")
+
+
+@pytest.mark.parametrize("version", [None, "v4", "v5", "v6", "v7"])
+def test_checkpoint_requires_supported_explicit_policy_version(version):
+  bundle = EITInputConfig().to_dict()
+  if version is None:
+    del bundle["policy_version"]
+  else:
+    bundle["policy_version"] = version
+  with pytest.raises(ValueError, match="v8 or v9"):
+    EITInputConfig.from_dict(bundle)
 
 
 @pytest.mark.parametrize(
@@ -182,13 +150,8 @@ def test_injected_and_reference_rotations_must_belong_to_so3(kind):
   )
   if kind == "reflection":
     invalid[:, :, 0].neg_()
-  posterior = PosteriorInput(replace(state, rotation=invalid), cov)
   with pytest.raises(ValueError, match="Rotation"):
-    build_actor_features(EITInputConfig(group="B"), state, posterior, reference)
-  with pytest.raises(ValueError, match="Rotation"):
-    build_motion_goal(
-      state, replace(reference, rotation=invalid[:, None].expand_as(reference.rotation))
-    )
+    create_episode_alignment(replace(state, rotation=invalid), state)
 
 
 @pytest.mark.parametrize("invalid", ["negative", "correlation", "deterministic"])
@@ -206,185 +169,8 @@ def test_large_unrelated_variance_cannot_mask_invalid_actor_covariance(invalid):
     encode_covariance(cov)
 
 
-def test_goal_layout_and_required_inputs():
-  state, reference, covariance = _inputs()
-  mean = replace(state, position=state.position + 0.3)
-  posterior = PosteriorInput(mean, covariance)
-  a, no_uncertainty = build_actor_features(EITInputConfig(), state, None, reference)
-  b, _ = build_actor_features(EITInputConfig(group="B"), None, posterior, reference)
-  c, uncertainty = build_actor_features(
-    EITInputConfig(group="C"), None, posterior, reference
-  )
-  assert a.shape == b.shape == c.shape == (2, 700)
-  assert uncertainty.shape == (2, 450)
-  assert no_uncertainty is None
-  torch.testing.assert_close(b, c)
-  torch.testing.assert_close(
-    a[:, :580], torch.cat((reference.joint_pos, reference.joint_vel), -1).flatten(1)
-  )
-  inverse = state.rotation.transpose(-1, -2)[:, None]
-  torch.testing.assert_close(
-    a[:, 610:670], (inverse @ reference.rotation)[..., :2].flatten(1)
-  )
-  torch.testing.assert_close(
-    a[:, 670:],
-    (inverse @ (reference.velocity - state.velocity[:, None]).unsqueeze(-1))
-    .squeeze(-1)
-    .flatten(1),
-  )
-  assert not torch.allclose(a, b)
-  for config in (
-    EITInputConfig(group="B"),
-    EITInputConfig(group="C"),
-    EITInputConfig(mode="eval"),
-  ):
-    with pytest.raises(ValueError, match="posterior mean"):
-      build_actor_features(config, state, None, reference)
-  with pytest.raises(ValueError, match="covariance"):
-    build_actor_features(
-      EITInputConfig(group="C"), state, PosteriorInput(mean), reference
-    )
-
-
-def test_actor_information_isolation():
-  state, reference, covariance = _inputs()
-  changed_truth = replace(
-    state, position=state.position + 100, velocity=state.velocity - 50
-  )
-  posterior = PosteriorInput(state, covariance)
-  for group in ("B", "C"):
-    config = EITInputConfig(group=group)
-    before = build_actor_features(config, state, posterior, reference)
-    after = build_actor_features(config, changed_truth, posterior, reference)
-    torch.testing.assert_close(before[0], after[0], atol=0, rtol=0)
-    if group == "C":
-      torch.testing.assert_close(before[1], after[1], atol=0, rtol=0)
-  for group in ("A", "B"):
-    config = EITInputConfig(group=group)
-    # Invalid covariance proves it is never read by A/B.
-    invalid = PosteriorInput(state, torch.full_like(covariance, float("nan")))
-    before = build_actor_features(config, state, posterior, reference)
-    after = build_actor_features(config, state, invalid, reference)
-    omitted = build_actor_features(config, state, PosteriorInput(state), reference)
-    assert before[1] is after[1] is omitted[1] is None
-    torch.testing.assert_close(before[0], after[0], atol=0, rtol=0)
-    torch.testing.assert_close(before[0], omitted[0], atol=0, rtol=0)
-
-
-@pytest.mark.parametrize(
-  "group,mode", [("A", "train"), ("A", "eval"), ("B", "train"), ("C", "train")]
-)
-def test_shared_reference_goals_match_standalone_actor_and_privileged_critic(
-  group, mode
-):
-  truth, reference, covariance = _inputs()
-  posterior = PosteriorInput(replace(truth, position=truth.position + 1), covariance)
-  config = EITInputConfig(group=group, mode=mode)
-  actor, uncertainty, critic = build_actor_critic_goals(
-    config, truth, posterior, reference
-  )
-  expected_actor, expected_uncertainty = build_actor_features(
-    config, truth, posterior, reference
-  )
-  torch.testing.assert_close(actor, expected_actor, atol=0, rtol=0)
-  torch.testing.assert_close(uncertainty, expected_uncertainty, atol=0, rtol=0)
-  torch.testing.assert_close(
-    critic, build_motion_goal(truth, reference)[0], atol=0, rtol=0
-  )
-  assert actor.data_ptr() != critic.data_ptr()
-
-
-def test_right_local_jacobian_finite_difference():
-  state, reference, _ = _inputs()
-  _, position, velocity = build_motion_goal(state, reference)
-  jacobian = task_error_jacobian(position, velocity)
-  finite_difference = []
-  eps = 1e-6
-  for axis in range(9):
-    delta = state.position.new_zeros(2, 9)
-    delta[:, axis] = eps
-    plus, minus = _perturb(state, delta), _perturb(state, -delta)
-    _, plus_p, plus_v = build_motion_goal(plus, reference)
-    _, minus_p, minus_v = build_motion_goal(minus, reference)
-    orient = _orientation_residual(state, plus, reference) - _orientation_residual(
-      state, minus, reference
-    )
-    finite_difference.append(
-      torch.cat((orient, plus_p - minus_p, plus_v - minus_v), -1) / (2 * eps)
-    )
-  torch.testing.assert_close(
-    torch.stack(finite_difference, -1), jacobian, atol=2e-9, rtol=2e-8
-  )
-
-
-def test_shared_perturbation_monte_carlo_covariance():
-  state, reference, covariance = _inputs(batch=1)
-  covariance = covariance * 1e-8
-  _, position, velocity = build_motion_goal(state, reference)
-  expected = task_error_covariance(covariance, position, velocity)[0]
-  samples = 14000
-  delta = torch.randn(
-    samples, 9, dtype=torch.float64, generator=torch.Generator().manual_seed(719)
-  )
-  delta = delta @ torch.linalg.cholesky(covariance[0]).T
-  perturbed = _perturb(state, delta)
-  expanded_ref = ReferenceWindow(
-    *(
-      v.expand(samples, *v.shape[1:])
-      for v in (
-        reference.joint_pos,
-        reference.joint_vel,
-        reference.rotation,
-        reference.position,
-        reference.velocity,
-      )
-    )
-  )
-  # Position/velocity directly, avoiding an unnecessary 700-wide target allocation.
-  inverse = perturbed.rotation.transpose(-1, -2)[:, None]
-  p = (
-    inverse @ (expanded_ref.position - perturbed.position[:, None]).unsqueeze(-1)
-  ).squeeze(-1)
-  v = (
-    inverse @ (expanded_ref.velocity - perturbed.velocity[:, None]).unsqueeze(-1)
-  ).squeeze(-1)
-  residual = torch.cat(
-    (_orientation_residual(state, perturbed, expanded_ref), p - position, v - velocity),
-    -1,
-  )
-  centered = residual - residual.mean(0)
-  empirical = torch.einsum("nti,ntj->tij", centered, centered) / (samples - 1)
-  assert torch.linalg.norm(empirical - expected) / torch.linalg.norm(expected) < 0.035
-  # The first and last reference frames are correlated, not independent samples.
-  empirical_cross = centered[:, 0].T @ centered[:, -1] / (samples - 1)
-  jacobian = task_error_jacobian(position, velocity)[0]
-  cross = jacobian[0] @ covariance[0] @ jacobian[-1].T
-  assert torch.linalg.norm(empirical_cross - cross) / torch.linalg.norm(cross) < 0.04
-
-
 def test_horizontal_invariance_and_fixed_episode_alignment():
   state, reference, covariance = _inputs()
-  yaw = state.position.new_tensor([[0, 0, 0.7], [0, 0, -1.2]])
-  rotation = torch.matrix_exp(skew(yaw))
-  translation = state.position.new_tensor([[3, -2, 0], [-1, 4, 0]])
-  transform = EpisodeAlignment(rotation, translation)
-  moved = RpvState(
-    rotation @ state.rotation,
-    (rotation @ state.position.unsqueeze(-1)).squeeze(-1) + translation,
-    (rotation @ state.velocity.unsqueeze(-1)).squeeze(-1),
-  )
-  config = EITInputConfig(group="C")
-  before = build_actor_features(
-    config, None, PosteriorInput(state, covariance), reference
-  )
-  after = build_actor_features(
-    config,
-    None,
-    PosteriorInput(moved, covariance),
-    apply_alignment(reference, transform),
-  )
-  torch.testing.assert_close(before[0], after[0], atol=1e-12, rtol=1e-12)
-  torch.testing.assert_close(before[1], after[1], atol=1e-12, rtol=1e-12)
   initial_ref = RpvState(
     reference.rotation[:, 0], reference.position[:, 0], reference.velocity[:, 0]
   )
@@ -419,10 +205,6 @@ def test_encoding_extreme_variance_correlation_and_invalid_covariance():
   ):
     with pytest.raises(ValueError):
       encode_covariance(bad)
-  full = torch.arange(12 * 12, dtype=torch.float32).reshape(12, 12)
-  indices = (4, 5, 6, 0, 1, 2, 8, 9, 10)
-  marginal = extract_rpv_covariance(full, indices)
-  torch.testing.assert_close(marginal, full[list(indices)][:, list(indices)])
 
 
 def test_gaussian_noise_distribution_and_known_action_channels():
@@ -438,21 +220,6 @@ def test_gaussian_noise_distribution_and_known_action_channels():
   torch.testing.assert_close(config.covariance(29).diagonal(), std.square())
   # Additive Gaussian gravity is intentionally not normalized back to the sphere.
   assert (noisy[:, :3].norm(dim=-1) - 1).abs().mean() > 0.9
-
-
-def test_geometry_preserves_mean_and_covariance_gradients():
-  state, reference, covariance = _inputs()
-  state.position.requires_grad_()
-  state.velocity.requires_grad_()
-  covariance.requires_grad_()
-  goal, uncertainty = build_actor_features(
-    EITInputConfig(group="C"), None, PosteriorInput(state, covariance), reference
-  )
-  loss = goal.square().mean() + uncertainty.square().mean()
-  loss.backward()
-  for value in (state.position, state.velocity, covariance):
-    assert value.grad is not None and torch.isfinite(value.grad).all()
-    assert value.grad.norm() > 0
 
 
 @pytest.mark.parametrize("dtype", (torch.float32, torch.float64))

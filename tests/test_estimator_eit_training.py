@@ -53,6 +53,13 @@ def training(seed=31, *, group="mean", buffer_size=8, replay_ratio=1):
     key: FieldSpec(tuple(value.shape[1:]), value.dtype)
     for key, value in template.items()
   }
+  runner._schema.update(
+    tracking_error=FieldSpec(9, torch.float64),
+    heading=FieldSpec(dtype=torch.float64),
+    heading_valid=FieldSpec(dtype=torch.bool),
+    xy=FieldSpec(2, torch.float64),
+    xy_valid=FieldSpec(dtype=torch.bool),
+  )
   runner.replay_buffer = ReplayBuffer(
     runner._schema, buffer_size, 2, initial_prior=runner._wm.initial_prior
   )
@@ -255,12 +262,10 @@ def test_two_method_initialization_and_cross_method_checkpoint():
   legacy = dict(bundle, version="eit_initialization_v5")
   for section in ("actors", "critics"):
     legacy[section] = {group: bundle[section][group] for group in ("mean", "belief")}
-  for group in ("mean", "belief"):
-    training(group=group).load_initialization(legacy)
-  for group in ("gt", "prop_kp"):
-    with pytest.raises(ValueError, match="four-method"):
+  for group in ("gt", "mean", "belief"):
+    with pytest.raises(ValueError, match="shared initialization"):
       training(group=group).load_initialization(legacy)
-  target = training(group="prop_kp")
+  target = training(group="belief")
   with pytest.raises(ValueError):
     target.load_state_dict(source.state_dict())
 
@@ -323,10 +328,8 @@ def test_policy_training_requires_full_replay_before_collection():
 
 
 def test_joint_training_rejects_retired_group_before_collection():
-  runner = _RoundRunner(group="B")
-  with pytest.raises(ValueError, match="mean or belief"):
-    EITTraining(runner)
-  assert runner.reset_count == 0
+  with pytest.raises(ValueError, match="gt, mean or belief"):
+    _RoundRunner(group="B")
 
 
 def test_model_validation_frames_update_policy_but_not_model_normalizers():
@@ -410,7 +413,6 @@ def test_replay_normalization_matches_full_reset_statistics_without_rollout(grou
     for chunk in env.iter_cached_policy_starts(locations, batch_size=len(locations[0])):
       obs = env.reset_prepared(chunk)
       expected_actor.update_normalization(obs)
-      expected_actor.condition_normalizer.update(obs["task_uncertainty"][..., :-29])
       expected_critic.update_normalization(obs["critic"])
   env.clear_rollout()
   with (

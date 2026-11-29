@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 import types
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
@@ -16,38 +15,41 @@ from supermimic.runners.eit_snapshots import checkpoint_snapshot_interval
 from supermimic.runners.supermimic_runner import SuperMimicRunnerCfg
 
 EIT_TRAINING_VERSION = "eit_model_training_v5"
-EIT_POLICY_TRAINING_VERSION = "eit_training_v7"
-EIT_V8_POLICY_TRAINING_VERSION = "eit_training_v8"
-_LEGACY_POLICY_VERSION = "eit_training_v5"
-LEGACY_INITIALIZATION_VERSION = "eit_initialization_v5"
-EIT_INITIALIZATION_VERSION = "eit_initialization_v6"
-EIT_V8_INITIALIZATION_VERSION = "eit_initialization_v8"
+EIT_POLICY_TRAINING_VERSION = "eit_training_v9"
+EIT_INITIALIZATION_VERSION = "eit_initialization_v9"
+POLICY_TRAINING_VERSIONS = {"v8": "eit_training_v8", "v9": EIT_POLICY_TRAINING_VERSION}
+INITIALIZATION_VERSIONS = {
+  "v8": "eit_initialization_v8",
+  "v9": EIT_INITIALIZATION_VERSION,
+}
 
 
 def validate_eit_checkpoint_contract(
   saved: dict,
   *,
   stage: str | None = None,
-  for_inference: bool = False,
-  archived_pilot: bool = False,
 ) -> None:
   """Validate the EIT format and the joint trainer's critic layout before loading."""
   version = saved.get("version") if isinstance(saved, dict) else None
-  legacy = for_inference and version == _LEGACY_POLICY_VERSION
-  archive = archived_pilot and version == "eit_training_v6"
-  if version not in (
-    EIT_TRAINING_VERSION,
-    EIT_POLICY_TRAINING_VERSION,
-    EIT_V8_POLICY_TRAINING_VERSION,
-  ) and not (legacy or archive):
-    raise ValueError(
-      f"Expected {EIT_TRAINING_VERSION} or {EIT_POLICY_TRAINING_VERSION} checkpoint, got {version!r}"
-    )
-  if saved["version"] == EIT_TRAINING_VERSION:
-    checkpoint_snapshot_interval(saved)
+  if (
+    version != EIT_TRAINING_VERSION and version not in POLICY_TRAINING_VERSIONS.values()
+  ):
+    raise ValueError(f"Expected an EIT v8 or v9 checkpoint, got {version!r}")
   kind = saved.get("stage")
   if kind not in ("model", "policy") or (stage is not None and kind != stage):
     raise ValueError(f"Unexpected EIT training stage: {kind!r}")
+  runner = saved.get("runner_config")
+  inputs = runner.get("estimator_inputs") if isinstance(runner, dict) else None
+  policy_version = inputs.get("policy_version") if isinstance(inputs, dict) else None
+  if policy_version not in POLICY_TRAINING_VERSIONS:
+    raise ValueError("Checkpoint requires an explicit v8 or v9 policy version")
+  if (
+    version != EIT_TRAINING_VERSION
+    and version != POLICY_TRAINING_VERSIONS[policy_version]
+  ):
+    raise ValueError("Tracking checkpoint and policy version disagree")
+  if saved["version"] == EIT_TRAINING_VERSION:
+    checkpoint_snapshot_interval(saved)
   expected_kind = "model" if saved["version"] == EIT_TRAINING_VERSION else "policy"
   if kind != expected_kind:
     raise ValueError("Checkpoint version and training stage disagree")
@@ -74,18 +76,7 @@ def validate_eit_checkpoint_contract(
       stride = saved["loop_config"]["posterior_save_stride"]
       revision = saved["model_revision"]
       compatible = (
-        kind == "policy"
-        and (
-          saved.get("posterior_replay_protocol")
-          == (
-            "incremental_posterior_sqrt_tril_f32_v2"
-            if archive
-            else POSTERIOR_REPLAY_VERSION
-          )
-          or for_inference
-          and saved.get("posterior_replay_protocol")
-          == "incremental_posterior_tril_f32_v1"
-        )
+        saved.get("posterior_replay_protocol") == POSTERIOR_REPLAY_VERSION
         and type(stride) is int
         and 1 <= stride <= saved["runner_config"]["buffer_size"]
         and type(revision) is int
@@ -100,50 +91,22 @@ def validate_eit_checkpoint_contract(
     if "critic" in saved or "policy" in saved:
       raise ValueError("Model-stage checkpoint contains policy training state")
     return
-  critic_version = "eit_rpv_belief_critic_v2" if legacy else CRITIC_INPUT_VERSION
-  if version == EIT_V8_POLICY_TRAINING_VERSION:
-    critic_version = "eit_tracking_critic_v8"
-  if archive:
-    critic_version = "eit_rpv_belief_critic_v3"
+  critic_version = CRITIC_INPUT_VERSION
   error = f"EIT checkpoint requires the {critic_version} critic contract"
   try:
     contract = saved["critic"]["contract"]
     config_data = dict(contract["config"])
-    if legacy:
-      # v5 actor inference only. Validate the extra critic column without loading it.
-      scale = config_data.pop("remaining_time_scale")
-      if (
-        not math.isfinite(scale)
-        or scale <= 0
-        or config_data["version"] != critic_version
-      ):
-        raise ValueError(error)
-      config_data["version"] = CRITIC_INPUT_VERSION
-    if archive:
-      if (
-        config_data["version"] != critic_version
-        or config_data["group"] not in ("A", "B", "C")
-        or config_data["tangent_version"] != "right_se23_theta_rho_nu_omega_q_qdot_v1"
-      ):
-        raise ValueError(error)
-      # The archived A/B/C critic layout has the same widths. Validate its
-      # stored identifiers above before reusing the numeric width/scale checks.
-      config_data.update(
-        version=CRITIC_INPUT_VERSION,
-        tangent_version=CriticInputConfig().tangent_version,
-      )
     config = CriticInputConfig(**config_data)
     group = saved["runner_config"]["estimator_inputs"]["group"]
     context_dim = contract["context_dim"]
-    input_dim = config.input_dim(context_dim) + int(legacy)
+    input_dim = config.input_dim(context_dim)
     context_scale = saved["world_model"]["sim_context"]["scale"]
     input_weight = saved["critic"]["state_dict"]["mlp.0.weight"]
     compatible = (
       contract["version"] == critic_version
       and config_data == config.to_dict()
       and config.group == group
-      and config.policy_version
-      == saved["runner_config"]["estimator_inputs"].get("policy_version", "v7")
+      and config.policy_version == policy_version
       and contract["input_dim"] == input_dim
     )
   except (KeyError, TypeError, ValueError) as exc:
@@ -179,14 +142,12 @@ def load_runner_cfg(run_config: dict[str, Any]) -> SuperMimicRunnerCfg:
   if not raw:
     raise ValueError("run has no serialized runner_cfg; cannot rebuild its config")
   raw = dict(raw)
-  # Earlier runner configs used this fixed FiLM architecture.
-  raw.setdefault("film_hidden_dims", (128, 64))
   inputs = raw.get("estimator_inputs")
-  if isinstance(inputs, dict) and "policy_version" not in inputs:
-    raw = dict(raw)
-    defaults = SuperMimicRunnerCfg()
-    for name in ("heading_rate_hz", "heading_dropout_probability", "heading_std"):
-      raw.setdefault(name, getattr(defaults, name))
+  if (
+    inputs is None or isinstance(inputs, dict) and inputs.get("policy_version") == "v8"
+  ):
+    raw.setdefault("film_hidden_dims", (128, 64))
+    raw.setdefault("xy_std", 0.05)
   defaulted = None if raw.get("estimator_inputs") is not None else []
   cfg = _rebuild(SuperMimicRunnerCfg, raw, defaulted, "")
   if defaulted:

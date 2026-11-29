@@ -293,6 +293,58 @@ class LieBeliefFilter:
     lower = torch.where(applied[..., None, None], lower, belief.covariance_sqrt)
     return BeliefState(mean, covariance_sqrt=lower), applied
 
+  def correct_planar_kernel(self, belief, xy, yaw, xy_valid, yaw_valid, std):
+    """Joint world-frame XY and wrapped yaw update in right-local coordinates."""
+    mean = belief.mean
+    rotation = mean.rotation
+    xy_valid = (
+      xy_valid
+      & rotation.isfinite().all(dim=(-1, -2))
+      & torch.isfinite(xy).all(-1)
+      & torch.isfinite(mean.position[..., :2]).all(-1)
+    )
+    yaw_valid = yaw_valid & torch.isfinite(yaw) & heading_projection_valid(rotation)
+    identity = torch.eye(3, dtype=rotation.dtype, device=rotation.device)
+    safe = replace(
+      mean, rotation=torch.where(yaw_valid[..., None, None], rotation, identity)
+    )
+    yaw_delta = torch.where(yaw_valid, yaw, 0) - self.heading_observation(safe)
+    xy_delta = torch.where(xy_valid[..., None], xy - mean.position[..., :2], 0)
+    residual = torch.cat(
+      (xy_delta, torch.atan2(yaw_delta.sin(), yaw_delta.cos()).unsqueeze(-1)), -1
+    )
+    xy_h = rotation.new_zeros((*rotation.shape[:-2], 2, TANGENT_DIM))
+    xy_h[..., 3:6] = rotation[..., :2, :]
+    h = torch.cat((xy_h, self.heading_jacobian(safe, validate=False)), -2)
+    mask = torch.stack((xy_valid, xy_valid, yaw_valid), -1)
+    # Zero rows have independent measurement noise and exactly zero gain.
+    lower, delta, *_ = self._correct_factor(
+      belief.covariance_sqrt,
+      torch.where(mask[..., None], h, 0),
+      std,
+      torch.where(mask, residual, 0),
+    )
+    updated = boxplus(mean, delta)
+    active = xy_valid | yaw_valid
+    fields = {
+      key: torch.where(
+        active[..., None, None] if key == "rotation" else active[..., None],
+        val,
+        getattr(mean, key),
+      )
+      for key, val in vars(updated).items()
+    }
+    return (
+      BeliefState(
+        LieState(**fields),
+        covariance_sqrt=torch.where(
+          active[..., None, None], lower, belief.covariance_sqrt
+        ),
+      ),
+      xy_valid,
+      yaw_valid,
+    )
+
   def transition_jacobian(
     self,
     mean: LieState,

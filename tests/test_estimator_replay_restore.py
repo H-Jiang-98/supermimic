@@ -14,8 +14,10 @@ from tests.test_estimator_runner import _PhysicalEnv, _runner
 
 
 def test_restore_real_heads_before_collection_and_after_partial_reset():
-  runner = _runner("B")
-  stochastic, _, template = setup_env("B")
+  runner = _runner("mean")
+  stochastic, _, template = setup_env("mean")
+  runner.wm_env.external_std = runner.cfg.external_std
+  runner.cfg.heading_dropout_probability = 1.0
   runner._dynamics = runner.wm_env.dynamics = runner._wm.dynamics = stochastic.dynamics
   runner.cfg.process_noise = stochastic.dynamics.process_noise_config
   real, imagined = runner.configure_belief_filter(
@@ -93,7 +95,7 @@ def test_restore_real_heads_before_collection_and_after_partial_reset():
 
 
 def test_invalid_head_metadata_leaves_replay_unchanged():
-  env, _, prior = setup_env("B")
+  env, _, prior = setup_env("mean")
   buffer = env.replay_buffer
   frame = buffer._storage[:, 0].clone()
   frame["episode_id"] += BATCH
@@ -122,7 +124,7 @@ def test_invalid_head_metadata_leaves_replay_unchanged():
   ],
 )
 def test_insert_rejects_inconsistent_replay_across_wrap(fault, message):
-  env, _, _ = setup_env("B")
+  env, _, _ = setup_env("mean")
   replay = env.replay_buffer
   frame = replay._storage[:, 0].clone()
   for t in (1, 2, 3):
@@ -153,7 +155,7 @@ def test_insert_rejects_inconsistent_replay_across_wrap(fault, message):
 
 @pytest.mark.parametrize("boundary", ["new_episode", "gap", "terminated", "truncated"])
 def test_sealing_compares_actions_and_context_only_across_recorded_successors(boundary):
-  env, _, _ = setup_env("B")
+  env, _, _ = setup_env("mean")
   replay = env.replay_buffer
   frame = replay._storage[:, 0].clone()
   frame["time_index"].fill_(1)

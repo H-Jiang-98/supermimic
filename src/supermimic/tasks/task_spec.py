@@ -84,12 +84,12 @@ def build_actor_obs_td(
   return TensorDict(obs, batch_size=[history.shape[0]], device=history.device)
 
 
-def make_estimator_motion_task(goal_dim=700) -> TaskSpec:
-  """The v1 motion task requires explicitly selected R/p/v, never pose alone."""
+def make_estimator_motion_task(goal_dim: int) -> TaskSpec:
+  """Tracking goals come from the current and future motion reference."""
 
   def extract(*args, **kwargs):
     raise RuntimeError(
-      "eit_rpv_v1 requires build_actor_features with explicit R/p/v and reference"
+      "EIT tracking requires build_actor_features with a motion reference"
     )
 
   return TaskSpec(name="motion", goal_dim=goal_dim, extract_training_goal=extract)

@@ -364,22 +364,9 @@ class BeliefModelTraining:
       else set()
     )
     saved_runner = dict(state.get("runner_config", {}))
-    # Historical v7/v8 checkpoints used the fixed [128, 64] FiLM network.
-    saved_runner.setdefault("film_hidden_dims", (128, 64))
-    if (
-      isinstance(saved_runner.get("estimator_inputs"), dict)
-      and "policy_version" not in saved_runner["estimator_inputs"]
-    ):
-      # New v8-only fields are defaults for historical v7 training checkpoints.
-      saved_runner = dict(saved_runner)
-      saved_runner["estimator_inputs"] = dict(
-        saved_runner["estimator_inputs"],
-        policy_version="v7",
-        gt_pose_std=(0.03, 0.03),
-        gt_velocity_std=0.2,
-      )
-      for name in ("heading_dropout_probability", "heading_rate_hz", "heading_std"):
-        saved_runner.setdefault(name, getattr(type(runner.cfg)(), name))
+    if (saved_runner.get("estimator_inputs") or {}).get("policy_version") == "v8":
+      saved_runner.setdefault("xy_std", 0.05)
+      saved_runner.setdefault("film_hidden_dims", (128, 64))
     if {k: v for k, v in saved_runner.items() if k not in operational} != {
       k: v for k, v in asdict(runner.cfg).items() if k not in operational
     }:

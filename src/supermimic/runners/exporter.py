@@ -365,30 +365,6 @@ def export_actor_as_onnx(
 
 
 class _EITMotionActor(nn.Module):
-  """One motion encoder with the training normalizers and optional FiLM."""
-
-  def __init__(self, actor):
-    super().__init__()
-    self.encoder = actor.encoders["motion"]
-    self.goal_normalizer = actor.goal_normalizers["motion"]
-    self.obs_normalizer = actor.obs_normalizer
-    self.decoder = actor.decoder
-    self.film = actor.film
-
-  def forward(self, history, goal, uncertainty=None):
-    z = self.encoder(self.goal_normalizer(goal)).tanh()
-    inputs = torch.cat((z, self.obs_normalizer(history).flatten(1)), dim=-1)
-    if self.film is None:
-      return self.decoder(inputs)
-    gamma, beta = self.film(uncertainty).chunk(2, dim=-1)
-    hidden = self.decoder[1](self.decoder[0](inputs))
-    hidden = (1 + gamma) * hidden + beta
-    for layer in self.decoder[2:]:
-      hidden = layer(hidden)
-    return hidden
-
-
-class _LocalEITMotionActor(nn.Module):
   def __init__(self, actor):
     super().__init__()
     self.actor = actor
@@ -402,7 +378,6 @@ def export_eit_actor(actor, env, wm, cfg, checkpoint_sha, path):
   import json
   from tempfile import TemporaryDirectory
 
-  from supermimic.estimator_inputs import GOAL_BLOCK_ORDER
   from supermimic.runners.belief_training import parameter_digest
   from supermimic.utils.helpers import (
     extract_action_scale_offset,
@@ -411,22 +386,22 @@ def export_eit_actor(actor, env, wm, cfg, checkpoint_sha, path):
 
   inputs = cfg.estimator_inputs
   if (
-    actor.history_length != 5 or actor.obs_dim != 93 or actor._task_names != ["motion"]
+    actor.history_length != 5
+    or actor.obs_dim != inputs.actor_frame_dim
+    or actor._task_names != ["motion"]
   ):
     raise ValueError("EIT export requires the G1 five-frame motion actor")
   scale, offset = extract_action_scale_offset(env)
   lower, upper = normalized_action_limits(env, 29)
   joint_term = env.unwrapped.action_manager.get_term("joint_pos")
-  names = ["history", "goal"]
-  samples = [torch.zeros(1, 5, 93), torch.zeros(1, actor.task_specs[0].goal_dim)]
-  if inputs.local_control:
-    names.append("condition")
-    samples.append(torch.zeros(1, actor.condition_normalizer._mean.shape[-1] + 29))
-  elif inputs.uses_uncertainty:
-    names.append("uncertainty")
-    samples.append(torch.zeros(1, 450))
+  names = ["history", "goal", "condition"]
+  samples = [
+    torch.zeros(1, 5, inputs.actor_frame_dim),
+    torch.zeros(1, inputs.goal_dim),
+    torch.zeros(1, 45 + 29),
+  ]
   contract = dict(
-    version="eit_actor_onnx_v1",
+    version="eit_tracking_actor_onnx_v1",
     checkpoint_sha256=checkpoint_sha,
     actor_sha256=parameter_digest(actor),
     world_model_version=wm.dynamics.model_version,
@@ -440,17 +415,14 @@ def export_eit_actor(actor, env, wm, cfg, checkpoint_sha, path):
       "joint_velocity",
       "previous_action",
     ],
+    observation_layout=inputs.observation_layout,
     goal_order=(
-      (
-        "heading_position",
-        "heading_rot6d",
-        "velocity_b",
-        "omega_b",
-        "joint_pos",
-        "joint_vel",
-      )
-      if inputs.local_control
-      else GOAL_BLOCK_ORDER
+      "heading_position",
+      "heading_rot6d",
+      "velocity_b",
+      "omega_b",
+      "joint_pos",
+      "joint_vel",
     ),
     action_output="normalized_before_limits",
     joint_names=joint_term.target_names,
@@ -462,7 +434,7 @@ def export_eit_actor(actor, env, wm, cfg, checkpoint_sha, path):
   path.parent.mkdir(parents=True, exist_ok=True)
   with TemporaryDirectory(dir=path.parent) as staging:
     staged = _export_module(
-      (_LocalEITMotionActor(actor) if inputs.local_control else _EITMotionActor(actor)),
+      _EITMotionActor(actor),
       tuple(samples),
       names,
       ["actions"],
@@ -483,10 +455,8 @@ class EITOnnxBackend:
 
     self.runtime = ReferenceEvaluator(model)
     self.inputs = {"history": "history", "goal": "goal_motion"}
-    if group in ("mean", "belief"):
+    if "condition" in self.runtime.input_names:
       self.inputs["condition"] = "task_uncertainty"
-    elif group == "C":
-      self.inputs["uncertainty"] = "task_uncertainty"
     if self.runtime.input_names != list(self.inputs) or self.runtime.output_names != [
       "actions"
     ]:
@@ -520,7 +490,7 @@ def load_eit_backend(path, checkpoint_sha, group, device, num_envs):
   metadata = {prop.key: prop.value for prop in model.metadata_props}
   contract = json.loads(metadata.get("eit_contract", "{}"))
   expected = dict(
-    version="eit_actor_onnx_v1", checkpoint_sha256=checkpoint_sha, group=group
+    version="eit_tracking_actor_onnx_v1", checkpoint_sha256=checkpoint_sha, group=group
   )
   if any(contract.get(key) != value for key, value in expected.items()):
     raise ValueError("EIT graph and evaluation checkpoint disagree")

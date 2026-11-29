@@ -1,0 +1,136 @@
+{
+  "protocol_git_revision": "b9ef3b4",
+  "training_seed": 2027,
+  "equal_initial_tensor_count": 271,
+  "config_diff_vs_zero": {
+    "0.0": [],
+    "0.1": [
+      {
+        "field": ".loop_config.cov_microbatch_size",
+        "baseline": 512,
+        "variant": 1024
+      },
+      {
+        "field": ".loop_config.lambda_nll",
+        "baseline": 0.0,
+        "variant": 0.1
+      },
+      {
+        "field": ".policy_config.microbatch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.max_iterations",
+        "baseline": 50000,
+        "variant": 30000
+      },
+      {
+        "field": ".runner_config.policy.batch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.run_name",
+        "baseline": "eit-belief-residual-lambda-0-seed2027",
+        "variant": "eit-belief-residual-lambda-0.1-seed2027"
+      }
+    ],
+    "0.2": [
+      {
+        "field": ".loop_config.cov_microbatch_size",
+        "baseline": 512,
+        "variant": 1024
+      },
+      {
+        "field": ".loop_config.lambda_nll",
+        "baseline": 0.0,
+        "variant": 0.2
+      },
+      {
+        "field": ".policy_config.microbatch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.max_iterations",
+        "baseline": 50000,
+        "variant": 30000
+      },
+      {
+        "field": ".runner_config.policy.batch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.run_name",
+        "baseline": "eit-belief-residual-lambda-0-seed2027",
+        "variant": "eit-belief-residual-lambda-0.2-seed2027"
+      }
+    ],
+    "0.5": [
+      {
+        "field": ".loop_config.cov_microbatch_size",
+        "baseline": 512,
+        "variant": 1024
+      },
+      {
+        "field": ".loop_config.lambda_nll",
+        "baseline": 0.0,
+        "variant": 0.5
+      },
+      {
+        "field": ".policy_config.microbatch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.max_iterations",
+        "baseline": 50000,
+        "variant": 30000
+      },
+      {
+        "field": ".runner_config.policy.batch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.run_name",
+        "baseline": "eit-belief-residual-lambda-0-seed2027",
+        "variant": "eit-belief-residual-lambda-0.5-seed2027"
+      }
+    ],
+    "1.0": [
+      {
+        "field": ".loop_config.cov_microbatch_size",
+        "baseline": 512,
+        "variant": 1024
+      },
+      {
+        "field": ".loop_config.lambda_nll",
+        "baseline": 0.0,
+        "variant": 1.0
+      },
+      {
+        "field": ".policy_config.microbatch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.max_iterations",
+        "baseline": 50000,
+        "variant": 30000
+      },
+      {
+        "field": ".runner_config.policy.batch_size",
+        "baseline": 2048,
+        "variant": 1024
+      },
+      {
+        "field": ".runner_config.run_name",
+        "baseline": "eit-belief-residual-lambda-0-seed2027",
+        "variant": "eit-belief-residual-lambda-1-seed2027"
+      }
+    ]
+  }
+}

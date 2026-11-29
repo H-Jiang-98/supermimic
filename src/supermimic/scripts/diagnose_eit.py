@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 from supermimic.belief import BeliefState
+from supermimic.collection_observations import fuse_recorded_packet
 from supermimic.critic_inputs import (
   CRITIC_INPUT_VERSION,
   BeliefCritic,
@@ -32,7 +33,7 @@ _CENSORED = {"clip_complete", "timeout", "evaluation_truncated"}
 
 def _validate_record(record, saved):
   if (
-    record.get("version") != "eit_diagnostic_episodes_v1"
+    record.get("version") != "eit_diagnostic_episodes_v2"
     or record.get("source") != "mujoco_evaluation"
     or record.get("split") != "diagnostic"
     or not record.get("episodes")
@@ -59,16 +60,12 @@ def _validate_record(record, saved):
       raise ValueError("Each diagnostic episode must start at zero and be continuous")
     for key, shape in {
       "full_state": (n, 71),
-      "sensor": (n, 93),
+      "sensor": (n, 102),
+      "heading": (n,),
+      **({"xy": (n, 2)} if "xy" in ep else {}),
       "action": (n, 29),
       "sim_ctx": (n, context["scale"].numel()),
-      "true_goal": (
-        n,
-        733
-        if saved.get("runner_config", {}).get("estimator_inputs", {}).get("group")
-        in ("mean", "belief")
-        else 700,
-      ),
+      "true_goal": (n, 733),
       "reward": (n,),
       "prior_mean": (71,),
       "prior_covariance": (70, 70),
@@ -80,7 +77,10 @@ def _validate_record(record, saved):
         or not torch.isfinite(value).all()
       ):
         raise ValueError(f"Invalid recorded {key}")
-    if not torch.equal(ep["sensor"][1:, 64:], ep["action"][:-1]):
+    for name in ("heading_valid", "xy_valid") if "xy" in ep else ("heading_valid",):
+      if ep[name].dtype != torch.bool or ep[name].shape != (n,):
+        raise ValueError(f"Invalid recorded {name}")
+    if not torch.equal(ep["sensor"][1:, 64:93], ep["action"][:-1]):
       raise ValueError("Executed action differs from next sensor's previous action")
     if not torch.equal(ep["sim_ctx"], ep["sim_ctx"][:1].expand_as(ep["sim_ctx"])):
       raise ValueError("Simulation context changed within an episode")
@@ -255,7 +255,7 @@ def _load_critic(saved, cfg, record, digest, device):
   if record["checkpoint_sha256"] != digest or record["group"] != group:
     raise ValueError("Critic Monte Carlo returns require episodes from this checkpoint")
   if record["actor_state_source"] not in (
-    ("truth", "posterior") if group == "A" else ("posterior",)
+    ("truth", "posterior") if group == "gt" else ("posterior",)
   ):
     raise ValueError("Incompatible behavior policy input source")
   critic = BeliefCritic(
@@ -281,7 +281,7 @@ def _load_critic(saved, cfg, record, digest, device):
   return critic.eval().requires_grad_(False).to(device), gamma, value_cap
 
 
-def _posterior_stream(estimator, ep, device):
+def _posterior_stream(estimator, ep, device, external_std):
   prior = BeliefState(
     LieState.from_full(ep["prior_mean"][None].to(device)),
     ep["prior_covariance"][None].to(device),
@@ -290,6 +290,7 @@ def _posterior_stream(estimator, ep, device):
     belief, diagnostic = estimator.correct(
       prior, ep["sensor"][t : t + 1, :64].to(device), return_diagnostics=True
     )
+    belief = fuse_recorded_packet(estimator, belief, ep, slice(t, t + 1), external_std)
     yield belief, diagnostic
     if t + 1 < len(ep["reward"]):
       prior = estimator.predict(
@@ -307,7 +308,9 @@ def score_frames(estimator, record, device, bins, critic_info):
     n = len(ep["reward"])
     values = []
     sensor = ep["sensor"].to(device)
-    for t, (belief, diagnostic) in enumerate(_posterior_stream(estimator, ep, device)):
+    for t, (belief, diagnostic) in enumerate(
+      _posterior_stream(estimator, ep, device, record["external_std"])
+    ):
       truth = LieState.from_full(ep["full_state"][t : t + 1].to(device))
       if bins is not None:
         bins.update(

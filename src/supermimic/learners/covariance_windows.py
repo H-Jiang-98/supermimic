@@ -62,11 +62,23 @@ def posterior_nll(
     )
     rows = heading_rows.get((chunk, step))
     if rows is not None:
-      corrected, applied = estimator.correct_heading_kernel(
-        belief.index(rows), headings[:, step].index_select(0, rows), heading_std
-      )
+      if "xy" in frames.keys():
+        yaw_valid = frames["heading_valid"][rows, step + 1]
+        corrected, _, applied = estimator.correct_planar_kernel(
+          belief.index(rows),
+          frames["xy"][rows, step + 1],
+          headings[rows, step],
+          frames["xy_valid"][rows, step + 1],
+          yaw_valid,
+          heading_std,
+        )
+        skipped += (yaw_valid & ~applied).sum()
+      else:
+        corrected, applied = estimator.correct_heading_kernel(
+          belief.index(rows), headings[:, step].index_select(0, rows), heading_std
+        )
+        skipped += (~applied).sum()
       belief = belief.index_copy(rows, corrected)
-      skipped += (~applied).sum()
     error = local_error(belief.mean, truth.index((slice(None), step)))[..., :9]
     scores.append(process_nll(error, belief.covariance_sqrt[..., :9, :9]))
   return torch.stack(scores).mean(), skipped
@@ -110,7 +122,9 @@ def score_covariance_batch(
   device = next(learner.noise_head.parameters()).device
   size = cfg.cov_microbatch_size if anchor is not None else learner.cov_cfg.batch_size
   rows = (
-    _heading_rows(frames["heading_valid"][:, 1:], size, device)
+    _heading_rows(
+      (frames["heading_valid"] | frames.get("xy_valid", False))[:, 1:], size, device
+    )
     if anchor is not None
     else {}
   )
@@ -137,7 +151,7 @@ def _score_chunks(
     std = estimator.measurement_config.standard_deviations(
       29, device=parameter.device, dtype=parameter.dtype
     )
-    heading_std = parameter.new_tensor([heading_std])
+    heading_std = parameter.new_tensor(heading_std).reshape(-1)
   if training:
     learner.begin_covariance_update()
   totals = torch.zeros(3, dtype=torch.float64, device=parameter.device)

@@ -29,14 +29,17 @@ from tensordict import TensorDict
 
 from supermimic.belief import BeliefState
 from supermimic.belief_provider import BeliefProvider, PreparedBelief
+from supermimic.collection_observations import fuse_recorded_packet
 from supermimic.estimator_inputs import (
   EITInputConfig,
   EpisodeAlignment,
   PosteriorInput,
   PosteriorProvider,
-  build_actor_critic_goals,
-  local_actor_features,
+  ReferenceWindow,
+  build_actor_features,
   sample_proprio,
+  v8_actor_features,
+  v8_tracking_frame,
 )
 from supermimic.local_control import privileged_goal
 from supermimic.motion_loader import (
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
 
 
 class _EstimatorGoals(NamedTuple):
+  reference: ReferenceWindow
   body_state: tuple[torch.Tensor, ...]
   actor: torch.Tensor
   critic: torch.Tensor
@@ -171,6 +175,7 @@ class WorldModelEnv(ABC):
     self.num_envs = batch_size
     self.replay_buffer = replay_buffer
     self.history_length = history_length
+    self.external_std = None
     self.estimator_input_config = estimator_input_config
     self.posterior_provider = posterior_provider
     self._posterior: PosteriorInput | None = None
@@ -447,6 +452,9 @@ class WorldModelEnv(ABC):
       sensors = frames["actor_obs"]
       offsets = torch.arange(1 - self.history_length, 1, device=self.device)
       current = estimator.correct(prior.index(None).clone(), sensors[:1, :64])
+      current = fuse_recorded_packet(
+        estimator, current, frames, slice(0, 1), self.external_std
+      )
       next_step = 1
 
     for requested in batched(times, batch_size, strict=False):
@@ -459,12 +467,17 @@ class WorldModelEnv(ABC):
               current, frames["action"][k - 1 : k], frames["sim_ctx"][k - 1 : k]
             )
             current = estimator.correct(predicted, sensors[k : k + 1, :64])
+            current = fuse_recorded_packet(
+              estimator, current, frames, slice(k, k + 1), self.external_std
+            )
           next_step = position + 1
           means.append(current.mean.to_full())
           factors.append(current.covariance_sqrt)
         indices = torch.tensor(positions, device=self.device)
         batch = frames[indices]
-        batch["sensor_window"] = sensors[(indices[:, None] + offsets).clamp_min(0)]
+        batch["sensor_window"] = torch.cat((sensors, frames["tracking_error"]), -1)[
+          (indices[:, None] + offsets).clamp_min(0)
+        ]
         belief = BeliefState(
           LieState.from_full(torch.cat(means)), covariance_sqrt=torch.cat(factors)
         )
@@ -874,7 +887,10 @@ class WorldModelEnv(ABC):
     shapes = {
       "aux_state": (7,),
       "rep_state": (68,),
-      "sensor_window": (self.history_length, 93),
+      "sensor_window": (
+        self.history_length,
+        self.estimator_input_config.actor_frame_dim,
+      ),
       "prev_action": (29,),
       "sim_ctx": (self.dynamics.sim_ctx_dim,),
       "alignment_rotation": (3, 3),
@@ -912,7 +928,7 @@ class WorldModelEnv(ABC):
     aux, rep = batch.pop("aux_state"), batch.pop("rep_state")
     LieState.from_rep(aux, rep).validate()
     batch["time_index"] = batch["segment_start_time"] + batch["segment_time"]
-    batch["actor_obs"] = batch["sensor_window"][:, -1]
+    batch["actor_obs"] = batch["sensor_window"][:, -1, :93]
     return self._reset_estimator_inputs(
       TensorDict(batch, batch_size=[self.num_envs]),
       None,
@@ -944,9 +960,13 @@ class WorldModelEnv(ABC):
       history = batch["sensor_window"].detach()
     else:
       history = batch["actor_obs"].detach().unsqueeze(1)
-    if history.shape != (self.num_envs, self.history_length, 93):
-      raise ValueError("Estimator sensor history must have shape (batch, H_obs, 93)")
-    if not torch.equal(history[:, -1, -29:], actions):
+    if history.shape != (
+      self.num_envs,
+      self.history_length,
+      self.estimator_input_config.actor_frame_dim,
+    ):
+      raise ValueError("Expected five 102-channel tracking frames per environment")
+    if not torch.equal(history[:, -1, 64:93], actions):
       raise ValueError("Stored measurement actions must equal replay prev_action")
     sensor = history[:, -1]
     if candidate is not None:
@@ -1091,12 +1111,15 @@ class WorldModelEnv(ABC):
       posterior,
       self.sim_ctx,
     )
+    sensor = self._tracking_frame(
+      pending["sensor"], pending["aux"], pending["rep"], posterior, goals.reference
+    )
     past = self._past_sensors
     if self.history_length > 1:
       past = torch.cat((past[:, 1:], self._latest_sensor.unsqueeze(1)), dim=1)
     frame_features = None
     if self.eit_critic:
-      history = torch.cat((past, pending["sensor"].unsqueeze(1)), dim=1)
+      history = torch.cat((past, sensor.unsqueeze(1)), dim=1)
       critic = self._build_eit_critic(
         pending["aux"],
         pending["rep"],
@@ -1110,7 +1133,7 @@ class WorldModelEnv(ABC):
     self._past_sensors = past
     self.aux_state, self.rep_state = pending["aux"], pending["rep"]
     self.joint_state, self.last_actions = pending["joints"], pending["actions"]
-    self.motion_times, self._latest_sensor = pending["times"], pending["sensor"]
+    self.motion_times, self._latest_sensor = pending["times"], sensor
     self._commit_estimator_goals(goals)
     self._pending_belief_step = None
     obs = (
@@ -1157,6 +1180,7 @@ class WorldModelEnv(ABC):
       sensor = self._sensor_from_state(
         rep, aux, joints, actions, self.sim_ctx, measurement_noise=measurement_noise
       )
+    sensor = self._tracking_frame(sensor, aux, rep, posterior, goals.reference)
     if self.history_length > 1:
       past = torch.cat(
         [self._past_sensors[:, 1:], self._latest_sensor.unsqueeze(1)], dim=1
@@ -1432,22 +1456,18 @@ class WorldModelEnv(ABC):
   ) -> _EstimatorGoals:
     assert self.estimator_input_config is not None
     reference = self.representation.reference_window(self.motion, times, alignment)
-    truth = (
-      LieState.from_rep(aux, rep)
-      if self.estimator_input_config.local_control
-      else self.representation.true_rpv(aux, rep)
-    )
-    if self.unfiltered_policy:
-      actor, uncertainty = local_actor_features(
-        self.estimator_input_config, truth, None, reference, context
-      )
-      critic = privileged_goal(truth, reference)
-    else:
-      actor, uncertainty, critic = build_actor_critic_goals(
-        self.estimator_input_config, truth, posterior, reference, context
-      )
+    truth = LieState.from_rep(aux, rep)
+    features = v8_actor_features if self.unfiltered_policy else build_actor_features
+    actor, uncertainty = features(self.estimator_input_config, posterior, reference)
+    critic = privileged_goal(truth, reference)
     bodies = self._aligned_reference_bodies(self.motion.body_state(times), alignment)
-    return _EstimatorGoals(bodies, actor, critic, uncertainty)
+    return _EstimatorGoals(reference, bodies, actor, critic, uncertainty)
+
+  def _tracking_frame(self, sensor, aux, rep, posterior, reference):
+    truth = LieState.from_rep(aux, rep)
+    cfg = self.estimator_input_config
+    noise = None if cfg.uses_posterior else torch.randn_like(sensor[..., :9])
+    return v8_tracking_frame(sensor, truth, posterior, reference, cfg, noise)
 
   def _commit_estimator_goals(self, goals: _EstimatorGoals) -> None:
     self._ref_body_state = goals.body_state
@@ -1494,7 +1514,11 @@ class WorldModelEnv(ABC):
       self.history_length, self.num_envs
     )
     batch = window[:, -1]
-    batch["sensor_window"] = window["actor_obs"]
+    batch["sensor_window"] = (
+      torch.cat((window["actor_obs"], window["tracking_error"]), -1)
+      if self.estimator_input_config is not None
+      else window["actor_obs"]
+    )
     batch["pad_mask"] = padded
     return batch
 

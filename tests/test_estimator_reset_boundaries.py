@@ -16,7 +16,7 @@ from tests.test_estimator_world_model_env import BATCH, _MeasurementPosterior
 
 @pytest.mark.parametrize("steps", [1, 10])
 def test_manual_collector_reset_restores_exact_new_episode_history(steps):
-  runner = _runner("B", provider=_MeasurementPosterior())
+  runner = _runner("mean", provider=_MeasurementPosterior())
   runner.env = _PhysicalEnv(runner)
   runner.action_manager = runner.env.action_manager
   runner.replay_buffer = ReplayBuffer(runner._buffer_schema(), 8, BATCH)

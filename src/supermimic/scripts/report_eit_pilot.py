@@ -387,7 +387,7 @@ def _validated_sources(audit, p, saved_validation, *, frames=None):
   try:
     # Existing admission checks load actual tensors, optimizer counters and critic
     # contracts and compare them to each indexed immutable checkpoint.
-    candidates = batch_eval_eit.candidates(manifest, archived_pilot=True)
+    candidates = batch_eval_eit.candidates(manifest)
     records = []
     for candidate in candidates:
       if "error" in candidate:
@@ -1112,7 +1112,7 @@ def _step_report(audit, protocol):
       continue
     try:
       state, checkpoint_sha = load_hashed_checkpoint(path, "cpu")
-      validate_eit_checkpoint_contract(state, stage="policy", archived_pilot=True)
+      validate_eit_checkpoint_contract(state, stage="policy")
       steps, updates = state["collected_steps"], state["update_groups"]
       audit.require(
         steps <= protocol["max_iterations"], f"{group}: exceeded cumulative budget"

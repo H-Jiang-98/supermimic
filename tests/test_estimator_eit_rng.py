@@ -9,7 +9,6 @@ from supermimic.models import ProcessNoiseConfig
 from supermimic.runners.eit_training import EITTraining
 from supermimic.runners.run_config import (
   EIT_INITIALIZATION_VERSION,
-  EIT_TRAINING_VERSION,
 )
 from supermimic.runners.supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg
 from supermimic.scripts.check_eit_training import parse_args
@@ -45,11 +44,11 @@ def test_resume_rejects_prior_replay_contract_without_changing_rng(make_loop):
   loop = make_loop()
   checkpoint = loop.state_dict()
   assert checkpoint["version"] == (
-    "eit_training_v7" if checkpoint["stage"] == "policy" else "eit_model_training_v5"
+    "eit_training_v9" if checkpoint["stage"] == "policy" else "eit_model_training_v5"
   )
   checkpoint["version"] = "eit_training_v6"
   rng = torch.random.get_rng_state()
-  with pytest.raises(ValueError, match=EIT_TRAINING_VERSION):
+  with pytest.raises(ValueError, match="v8 or v9"):
     loop.load_state_dict(checkpoint)
   assert torch.equal(torch.random.get_rng_state(), rng)
 

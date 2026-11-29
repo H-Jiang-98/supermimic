@@ -15,13 +15,15 @@ from typing import Any, Literal, Protocol
 
 import torch
 
-from supermimic.eit_methods import BASELINES, LOCAL_METHODS, EstimatorGroup
+from supermimic.eit_methods import (
+  METHODS,
+  POLICY_VERSIONS,
+  EstimatorGroup,
+  PolicyVersion,
+)
 from supermimic.local_control import (
   GOAL_DIM,
-  VECH_DIM,
   LocalReference,
-  local_covariance_features,
-  local_state,
   privileged_goal,
   root_tracking_covariance,
   root_tracking_error,
@@ -29,23 +31,12 @@ from supermimic.local_control import (
 from supermimic.utils.lie_state import LieState, boxplus
 from supermimic.utils.validation import (
   check_covariance,
-  covariance_encoding_invalid,
   rotation_valid,
   validate_rotation,
 )
 
-INPUT_VERSION = "eit_se3_inputs_v2"
 V8_INPUT_VERSION = "eit_tracking_history_v8"
-COVARIANCE_ENCODING = "log_std_corr_v1"
-NUM_REFERENCE_FRAMES = 10
-GOAL_BLOCK_ORDER = (
-  "joint_reference",
-  "relative_position",
-  "relative_rotation",
-  "relative_velocity",
-)
-RPV_ERROR_ORDER = ("theta", "rho", "nu")
-UNCERTAINTY_DIM = 45 * NUM_REFERENCE_FRAMES
+TRACKING_COVARIANCE_ENCODING = "root_tracking9_log_std_corr_v1"
 
 
 @dataclass(frozen=True)
@@ -131,51 +122,40 @@ def _measurement_tensors(
 
 @dataclass(frozen=True)
 class EITInputConfig:
-  group: EstimatorGroup = "A"
+  group: EstimatorGroup = "mean"
   mode: Literal["train", "eval"] = "train"
   history_length: int = 5
   residual_actor: bool = False
-  version: str | None = None
-  covariance_encoding: str | None = None
+  version: str = V8_INPUT_VERSION
+  covariance_encoding: str = TRACKING_COVARIANCE_ENCODING
   covariance_std_floor: float = 1e-6
   covariance_scales: tuple[float, float, float] = (1.0, 1.0, 1.0)
   measurement_noise: GaussianMeasurementConfig = field(
     default_factory=GaussianMeasurementConfig
   )
-  policy_version: Literal["v7", "v8"] = "v7"
+  policy_version: PolicyVersion = "v9"
   gt_pose_std: tuple[float, float] = (0.03, 0.03)
   gt_velocity_std: float = 0.2
 
   def __post_init__(self) -> None:
-    if self.policy_version not in ("v7", "v8"):
+    if self.policy_version not in POLICY_VERSIONS:
       raise ValueError("Unsupported EIT policy version")
-    if self.v8 and self.group not in ("gt", "mean", "belief"):
-      raise ValueError("EIT v8 requires gt, mean or belief")
-    if self.v8 and self.history_length != 5:
-      raise ValueError("EIT v8 requires five complete history frames")
+    if self.group not in METHODS:
+      raise ValueError("EIT tracking requires gt, mean or belief")
+    if type(self.history_length) is not int or self.history_length != 5:
+      raise ValueError("EIT tracking requires five complete history frames")
     if len(self.gt_pose_std) != 2 or any(
       not math.isfinite(value) or value < 0
       for value in (*self.gt_pose_std, self.gt_velocity_std)
     ):
       raise ValueError("GT noise requires finite nonnegative standard deviations")
-    if self.group not in ("A", "B", "C", *LOCAL_METHODS):
-      raise ValueError(f"Unknown ablation group: {self.group}")
-    if type(self.residual_actor) is not bool or (
-      self.residual_actor and not self.local_control
-    ):
-      raise ValueError("Residual control requires a local policy")
+    if type(self.residual_actor) is not bool:
+      raise ValueError("residual_actor must be a boolean")
     if self.mode not in ("train", "eval"):
       raise ValueError(f"Unknown actor input mode: {self.mode}")
-    if not isinstance(self.history_length, int) or self.history_length <= 0:
-      raise ValueError("history_length must be a positive integer")
-    expected_version = V8_INPUT_VERSION if self.v8 else INPUT_VERSION
-    if self.version is None:
-      object.__setattr__(self, "version", expected_version)
-    expected_encoding = self.default_covariance_encoding
-    if self.covariance_encoding is None:
-      object.__setattr__(self, "covariance_encoding", expected_encoding)
     if (
-      self.version != expected_version or self.covariance_encoding != expected_encoding
+      self.version != V8_INPUT_VERSION
+      or self.covariance_encoding != TRACKING_COVARIANCE_ENCODING
     ):
       raise ValueError("Unsupported estimator actor input/covariance version")
     if not math.isfinite(self.covariance_std_floor) or self.covariance_std_floor <= 0:
@@ -190,12 +170,8 @@ class EITInputConfig:
       raise TypeError("measurement_noise must be GaussianMeasurementConfig")
 
   @property
-  def v8(self) -> bool:
-    return self.policy_version == "v8"
-
-  @property
   def actor_frame_dim(self) -> int:
-    return 102 if self.v8 else 93
+    return 102
 
   @property
   def observation_layout(self) -> dict:
@@ -203,70 +179,47 @@ class EITInputConfig:
       "history_length": self.history_length,
       "frame_dim": self.actor_frame_dim,
       "order": "oldest_first",
-      "fields": [("proprio", 64), ("previous_executed_action", 29)]
-      + (
-        [
-          ("se3_log_state_inverse_reference", 6),
-          ("reference_velocity_in_state_body_minus_body_velocity", 3),
-        ]
-        if self.v8
-        else []
-      ),
+      "fields": [
+        ("proprio", 64),
+        ("previous_executed_action", 29),
+        ("se3_log_state_inverse_reference", 6),
+        ("reference_velocity_in_state_body_minus_body_velocity", 3),
+      ],
     }
 
   @property
-  def default_covariance_encoding(self) -> str:
-    if self.v8:
-      return "root_tracking9_log_std_corr_v1"
-    return "local68_raw_vech_v1" if self.local_control else COVARIANCE_ENCODING
-
-  @property
-  def local_control(self) -> bool:
-    return self.group in LOCAL_METHODS
-
-  @property
   def unfiltered_policy(self) -> bool:
-    return self.group in BASELINES
+    return not self.uses_posterior
 
   @property
   def goal_dim(self) -> int:
-    return GOAL_DIM if self.local_control else 700
+    return GOAL_DIM
 
   @property
   def uses_posterior(self) -> bool:
-    if self.v8:
-      return self.group != "gt" or self.mode == "eval"
-    return not self.unfiltered_policy and (self.group != "A" or self.mode == "eval")
+    return self.group != "gt" or self.mode == "eval"
 
   @property
   def uses_uncertainty(self) -> bool:
-    return self.group in ("C", "belief")
+    return self.group == "belief"
 
   @property
   def critic_uses_belief(self) -> bool:
-    """The critic uses RPV belief for B/C, regardless of actor FiLM."""
-    return self.group not in ("A", *BASELINES)
+    return self.group != "gt"
 
   def to_dict(self) -> dict[str, Any]:
-    values = asdict(self)
-    if not self.v8:
-      for name in ("policy_version", "gt_pose_std", "gt_velocity_std"):
-        values.pop(name)
-    return values
+    return asdict(self)
 
   @classmethod
   def from_dict(cls, values: dict[str, Any]) -> EITInputConfig:
     values = dict(values)
-    if "policy_version" not in values:
-      values.update(policy_version="v7", gt_pose_std=(0.03, 0.03), gt_velocity_std=0.2)
-    if "version" not in values or "covariance_encoding" not in values:
-      raise ValueError("Checkpoint lacks estimator actor input version metadata")
-    if values["version"] != (
-      V8_INPUT_VERSION if values.get("policy_version") == "v8" else INPUT_VERSION
+    if values.get("policy_version") not in POLICY_VERSIONS:
+      raise ValueError("Checkpoint requires an explicit v8 or v9 policy version")
+    if (
+      values.get("version") != V8_INPUT_VERSION
+      or values.get("covariance_encoding") != TRACKING_COVARIANCE_ENCODING
     ):
-      raise ValueError(
-        f"Unsupported estimator input version {values['version']!r}; expected {INPUT_VERSION}"
-      )
+      raise ValueError("Unsupported estimator actor input/covariance version")
     missing = {item.name for item in fields(cls)} - values.keys()
     if missing:
       raise ValueError(
@@ -292,9 +245,7 @@ class RpvState:
 
 @dataclass(frozen=True)
 class PosteriorInput:
-  mean: RpvState
-  covariance_rpv: torch.Tensor | None = None
-  state: LieState | None = None
+  state: LieState
   factor: torch.Tensor | None = None
 
 
@@ -414,23 +365,6 @@ def sample_proprio(
   )
 
 
-def select_actor_state(
-  config: EITInputConfig, truth: RpvState | None, posterior: PosteriorInput | None
-) -> RpvState:
-  if config.uses_posterior:
-    if posterior is None:
-      raise ValueError(
-        f"Group {config.group} in {config.mode} mode requires posterior mean"
-      )
-    state = posterior.mean
-  else:
-    if truth is None:
-      raise ValueError("Group A training requires the privileged true state")
-    state = truth
-  _validate_state(state)
-  return state
-
-
 def _validate_state(state: RpvState) -> None:
   if state.position.ndim != 2 or state.position.shape[-1] != 3:
     raise ValueError("RpvState.position must have shape (batch, 3)")
@@ -447,26 +381,13 @@ def _validate_state(state: RpvState) -> None:
   validate_rotation(state.rotation)
 
 
-def build_motion_goal(
-  state: RpvState, reference: ReferenceWindow
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  """Return goal, local position errors and local velocity errors.
-
-  Goal order is joints, position, row-major first-two-column rot6d, velocity.
-  Joint count is generic; G1's 29 joints give 700 channels.
-  """
-  _validate_state(state)
-  validate_reference_batch(
-    reference, batch_size=len(state.position), like=state.position
-  )
-  return _motion_goal(state, reference)
-
-
 def validate_reference_batch(
   reference: ReferenceWindow, *, batch_size: int, like: torch.Tensor, bodies=()
 ) -> None:
   """Check a complete reference batch with one host decision on the valid path."""
-  shape = (batch_size, 1 if reference.local is not None else NUM_REFERENCE_FRAMES)
+  if reference.local is None:
+    raise ValueError("Tracking requires a current and future motion reference")
+  shape = (batch_size, 1)
   if (
     reference.joint_pos.ndim != 3
     or reference.joint_pos.shape[:2] != shape
@@ -476,7 +397,7 @@ def validate_reference_batch(
     or reference.velocity.shape != (*shape, 3)
   ):
     raise ValueError(
-      "ReferenceWindow must contain ten consistent frames per environment"
+      "Tracking reference fields must match the current frame for each environment"
     )
   values = (
     reference.joint_pos,
@@ -485,8 +406,7 @@ def validate_reference_batch(
     reference.position,
     reference.velocity,
   )
-  if reference.local is not None:
-    values += (reference.local.goal, reference.local.y, reference.local.next_joint)
+  values += (reference.local.goal, reference.local.y, reference.local.next_joint)
   if any(v.device != like.device or v.dtype != like.dtype for v in values):
     raise ValueError("Reference and state must share dtype and device")
   if not reference.rotation.is_floating_point():
@@ -502,92 +422,6 @@ def validate_reference_batch(
     raise ValueError("Reference bodies must be finite")
 
 
-def _motion_goal(
-  state: RpvState, reference: ReferenceWindow
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  inverse = state.rotation.transpose(-1, -2)[:, None]
-  position = (
-    inverse @ (reference.position - state.position[:, None]).unsqueeze(-1)
-  ).squeeze(-1)
-  velocity = (
-    inverse @ (reference.velocity - state.velocity[:, None]).unsqueeze(-1)
-  ).squeeze(-1)
-  rotation = inverse @ reference.rotation
-  joints = torch.cat((reference.joint_pos, reference.joint_vel), dim=-1)
-  goal = torch.cat(
-    (
-      joints.flatten(1),
-      position.flatten(1),
-      rotation[..., :2].flatten(1),
-      velocity.flatten(1),
-    ),
-    dim=-1,
-  )
-  return goal, position, velocity
-
-
-def _goal_with_checked_reference(
-  state: RpvState, reference: ReferenceWindow
-) -> torch.Tensor:
-  """Build a second goal against a reference already validated for the first."""
-  _validate_state(state)
-  if (
-    state.position.shape[0] != reference.position.shape[0]
-    or state.position.dtype != reference.position.dtype
-    or state.position.device != reference.position.device
-  ):
-    raise ValueError("Reference and state must share batch, dtype and device")
-  return _motion_goal(state, reference)[0]
-
-
-def skew(vector: torch.Tensor) -> torch.Tensor:
-  x, y, z = vector.unbind(-1)
-  zero = torch.zeros_like(x)
-  return torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), dim=-1).reshape(
-    *vector.shape[:-1], 3, 3
-  )
-
-
-def task_error_jacobian(
-  position_error: torch.Tensor, velocity_error: torch.Tensor
-) -> torch.Tensor:
-  """Right-local state error -> [left orientation error, position, velocity]."""
-  if position_error.shape != velocity_error.shape or position_error.shape[-1] != 3:
-    raise ValueError("Position and velocity errors must have identical (...,3) shapes")
-  eye = torch.eye(3, dtype=position_error.dtype, device=position_error.device)
-  eye = eye.expand(*position_error.shape[:-1], 3, 3)
-  zero = torch.zeros_like(eye)
-  return torch.cat(
-    (
-      torch.cat((-eye, zero, zero), dim=-1),
-      torch.cat((skew(position_error), -eye, zero), dim=-1),
-      torch.cat((skew(velocity_error), zero, -eye), dim=-1),
-    ),
-    dim=-2,
-  )
-
-
-def extract_rpv_covariance(
-  covariance: torch.Tensor, indices: tuple[int, ...] = tuple(range(9))
-) -> torch.Tensor:
-  """Extract a marginal block, retaining cross terms, from a full posterior.
-
-  ``indices`` must explicitly follow theta/rho/nu order if the full filter's
-  tangent ordering differs. No conditional covariance or Schur complement.
-  """
-  if covariance.ndim < 2 or covariance.shape[-2] != covariance.shape[-1]:
-    raise ValueError("Full posterior covariance must be square")
-  if (
-    len(indices) != 9
-    or len(set(indices)) != 9
-    or min(indices) < 0
-    or max(indices) >= covariance.shape[-1]
-  ):
-    raise ValueError("RPV marginal requires nine distinct valid tangent indices")
-  index = torch.tensor(indices, device=covariance.device, dtype=torch.long)
-  return covariance.index_select(-2, index).index_select(-1, index)
-
-
 def validate_covariance(covariance: torch.Tensor) -> torch.Tensor:
   """Reject invalid covariance, allowing only roundoff-level asymmetry/PSD error."""
   if covariance.shape[-2:] != (9, 9) or not covariance.is_floating_point():
@@ -596,24 +430,6 @@ def validate_covariance(covariance: torch.Tensor) -> torch.Tensor:
     covariance, "Covariance", rtol=64 * torch.finfo(covariance.dtype).eps
   )
   return (covariance + covariance.mT) * 0.5
-
-
-def task_error_covariance(
-  covariance_rpv: torch.Tensor,
-  position_error: torch.Tensor,
-  velocity_error: torch.Tensor,
-) -> torch.Tensor:
-  covariance_rpv = validate_covariance(covariance_rpv)
-  if covariance_rpv.shape != (position_error.shape[0], 9, 9):
-    raise ValueError(
-      "One RPV covariance (batch,9,9) is required for the current posterior"
-    )
-  return task_error_covariance_kernel(covariance_rpv, position_error, velocity_error)
-
-
-def task_error_covariance_kernel(covariance_rpv, position_error, velocity_error):
-  jacobian = task_error_jacobian(position_error, velocity_error)
-  return jacobian @ covariance_rpv[:, None] @ jacobian.transpose(-1, -2)
 
 
 def encode_covariance(
@@ -636,15 +452,24 @@ def covariance_encoding_constants(reference, scales, std_floor):
   """Prepare and validate dtype-specific constants outside a captured rollout."""
   scale = reference.new_tensor(scales).repeat_interleave(3)
   floor = reference.new_tensor(std_floor**2)
+  variance = scale.square()
   if not (
-    torch.isfinite(scale.square()).all()
-    and (scale.square() > 0).all()
-    and torch.isfinite(floor)
-    and floor > 0
+    (variance.isfinite() & (variance > 0)).all() & floor.isfinite() & (floor > 0)
   ):
     raise ValueError("Covariance scales/floor are not representable in this dtype")
   rows, cols = torch.triu_indices(9, 9, offset=1, device=reference.device)
   return scale, floor, rows, cols
+
+
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _tracking_encoding_constants(device, dtype, scales, std_floor):
+  # Collection can populate the cache under inference_mode or a torch.func
+  # transform. Keep ordinary constants that autograd can also save for backward.
+  with torch._C._DisableFuncTorch():
+    return covariance_encoding_constants(
+      torch.empty(0, device=device, dtype=dtype), scales, std_floor
+    )
 
 
 def encode_covariance_kernel(covariance, constants):
@@ -656,131 +481,22 @@ def encode_covariance_kernel(covariance, constants):
   return torch.cat((std.log(), correlation[..., rows, cols].clamp(-1.0, 1.0)), -1)
 
 
-def velocity_rotation_block(posterior, velocity_error):
-  # R.T @ v_ref_world - v_body has rotation derivative [R.T @ v_ref_world]x.
-  # The older externally supplied RPV marginal uses world velocity perturbations.
-  if posterior.state is None:
-    return velocity_error
-  return velocity_error + posterior.state.velocity[:, None]
-
-
 def build_actor_features(
   config: EITInputConfig,
-  truth: RpvState | LieState | None,
   posterior: PosteriorInput | None,
   reference: ReferenceWindow,
-  context: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-  if config.v8:
-    goal, condition = v8_actor_features(config, posterior, reference)
-    if not torch.isfinite(goal).all() or not torch.isfinite(condition).all():
-      raise ValueError("Non-finite v8 actor input")
-    return goal, condition
-  if config.local_control:
-    if config.group == "gt" and not isinstance(truth, LieState):
-      raise ValueError("GT modulation requires the full local ground-truth state")
-    goal, condition = local_actor_features(config, truth, posterior, reference, context)
-    if not torch.isfinite(goal).all() or not torch.isfinite(condition).all():
-      raise ValueError("Non-finite local actor input")
-    return goal, condition
-  state = select_actor_state(config, truth, posterior)
-  validate_reference_batch(
-    reference, batch_size=len(state.position), like=state.position
-  )
-  goal, position_error, velocity_error = _motion_goal(state, reference)
-  if not config.uses_uncertainty:
-    # Deliberately do not even validate covariance on A/B actor paths.
-    return goal, None
-  if posterior is None or posterior.covariance_rpv is None:
-    raise ValueError("Group C actor requires posterior covariance_rpv")
-  covariance = task_error_covariance(
-    posterior.covariance_rpv,
-    position_error,
-    velocity_rotation_block(posterior, velocity_error),
-  )
-  encoded = encode_covariance(
-    covariance, std_floor=config.covariance_std_floor, scales=config.covariance_scales
-  )
-  return goal, encoded.flatten(1)
+) -> tuple[torch.Tensor, torch.Tensor]:
+  goal, condition = v8_actor_features(config, posterior, reference)
+  if not (goal.isfinite().all() & condition.isfinite().all()):
+    raise ValueError("Non-finite tracking actor input")
+  return goal, condition
 
 
-def build_actor_critic_goals(
-  config: EITInputConfig,
-  truth: RpvState | LieState,
-  posterior: PosteriorInput | None,
-  reference: ReferenceWindow,
-  context: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-  """Build both goals against one reference, using privilege only for the critic
-  and actors configured for true-state input.
-  """
-  actor, uncertainty = build_actor_features(
-    config, truth, posterior, reference, context
-  )
-  if config.local_control:
-    return actor, uncertainty, privileged_goal(truth, reference)
-  # Actor observations can be handed to a caller separately from the stored
-  # privileged goal. Preserve independent storage even when values agree.
-  critic = (
-    _goal_with_checked_reference(truth, reference)
-    if config.uses_posterior
-    else actor.clone()
-  )
-  return actor, uncertainty, critic
-
-
-def build_actor_critic_goals_kernel(
-  config, truth, posterior, reference, constants, context=None
-):
-  """Tensor-only goals and numerical status for a fixed training configuration."""
-  if config.v8:
-    goal, condition = v8_actor_features(config, posterior, reference, constants)
-    invalid = ~torch.isfinite(condition).all(-1) | ~torch.isfinite(goal).all(-1)
-    return goal, condition, privileged_goal(truth, reference), invalid
-  if config.local_control:
-    goal, condition = local_actor_features(config, truth, posterior, reference, context)
-    invalid = ~torch.isfinite(condition).all(-1) | ~torch.isfinite(goal).all(-1)
-    return goal, condition, privileged_goal(truth, reference), invalid
-  state = posterior.mean if config.uses_posterior else truth
-  actor, position_error, velocity_error = _motion_goal(state, reference)
-  uncertainty = None
-  invalid = torch.zeros(actor.shape[0], device=actor.device, dtype=torch.bool)
-  if config.uses_uncertainty:
-    covariance = posterior.covariance_rpv
-    tolerance = 64 * torch.finfo(covariance.dtype).eps
-    invalid = covariance_encoding_invalid(covariance, rtol=tolerance)
-    covariance = (covariance + covariance.mT) * 0.5
-    task_covariance = task_error_covariance_kernel(
-      covariance, position_error, velocity_rotation_block(posterior, velocity_error)
-    )
-    # Inspect the projected covariance before the encoder can hide numerical
-    # failures with variance floors or correlation clamps.
-    invalid = invalid | covariance_encoding_invalid(
-      task_covariance, rtol=tolerance
-    ).flatten(1).any(-1)
-    uncertainty = encode_covariance_kernel(task_covariance, constants).flatten(1)
-  critic = _motion_goal(truth, reference)[0] if config.uses_posterior else actor.clone()
-  return actor, uncertainty, critic, invalid
-
-
-def local_actor_features(config, truth, posterior, reference, context):
-  if reference.local is None or context is None:
-    raise ValueError("Local policy requires the current reference and physical context")
-  local = reference.local
-  if config.unfiltered_policy:
-    covariance = context.new_zeros((*context.shape[:-1], VECH_DIM))
-    if config.group == "gt":
-      y = local_state(truth)
-      error = y - local.y
-    else:
-      y = error = torch.zeros_like(local.y)
-  else:
-    if posterior is None or posterior.state is None or posterior.factor is None:
-      raise ValueError("Local policy requires a full posterior mean and square root")
-    y = local_state(posterior.state)
-    error = y - local.y
-    covariance = local_covariance_features(posterior.state, posterior.factor)
-  return local.goal, torch.cat((y, error, context, covariance, local.next_joint), -1)
+def build_actor_critic_goals_kernel(config, truth, posterior, reference, constants):
+  """Tensor-only goals and numerical status for one tracking configuration."""
+  goal, condition = v8_actor_features(config, posterior, reference, constants)
+  invalid = ~condition.isfinite().all(-1) | ~goal.isfinite().all(-1)
+  return goal, condition, privileged_goal(truth, reference), invalid
 
 
 def perturb_gt_state(truth, noise, config):
@@ -800,6 +516,8 @@ def perturb_gt_state(truth, noise, config):
 
 def v8_tracking_frame(sensor, truth, posterior, reference, config, gt_noise=None):
   if config.uses_posterior:
+    if posterior is None or posterior.state is None:
+      raise ValueError("Tracking history requires a complete posterior state")
     state = posterior.state
   else:
     if gt_noise is None:
@@ -819,6 +537,10 @@ def v8_actor_features(config, posterior, reference, constants=None):
   if local is None:
     raise ValueError("v8 requires a current and future motion reference")
   if config.uses_uncertainty:
+    if posterior is None or posterior.state is None or posterior.factor is None:
+      raise ValueError(
+        "Tracking covariance requires a complete posterior state and factor"
+      )
     covariance = root_tracking_covariance(
       posterior.state,
       posterior.factor,
@@ -827,8 +549,11 @@ def v8_actor_features(config, posterior, reference, constants=None):
       reference.velocity[..., 0, :],
     )
     if constants is None:
-      constants = covariance_encoding_constants(
-        covariance, config.covariance_scales, config.covariance_std_floor
+      constants = _tracking_encoding_constants(
+        covariance.device,
+        covariance.dtype,
+        tuple(config.covariance_scales),
+        config.covariance_std_floor,
       )
     features = encode_covariance_kernel(covariance, constants)
   else:

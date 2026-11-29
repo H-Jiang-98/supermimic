@@ -13,6 +13,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+from supermimic.collection_observations import CollectionObservations
 from supermimic.estimator_inputs import EITInputConfig, EpisodeAlignment, PosteriorInput
 from supermimic.models import ProcessNoiseConfig
 from supermimic.replay_buffer import ReplayBuffer
@@ -35,7 +36,7 @@ from tests.test_estimator_world_model_env import (
 )
 
 
-def _config(group="C", mode="train"):
+def _config(group="belief", mode="train"):
   return SuperMimicRunnerCfg.for_estimator_inputs(
     estimator_inputs=EITInputConfig(group=group, mode=mode),
     actor_hidden_dims=(24, 12),
@@ -43,7 +44,7 @@ def _config(group="C", mode="train"):
   )
 
 
-def _runner(group="C", mode="train", provider=None):
+def _runner(group="belief", mode="train", provider=None):
   imagined = _env(group=group, mode=mode)
   batch = _batch()
   runner = object.__new__(SuperMimicRunner)
@@ -70,7 +71,11 @@ def _runner(group="C", mode="train", provider=None):
       batch["alignment_rotation"].clone(), batch["alignment_translation"].clone()
     ),
   )
-  runner._sim_history = batch["sensor_window"].clone()
+  runner._sim_history = batch["sensor_window"][..., :93].clone()
+  runner._v8_history = runner._v8_gt_noise = runner._v8_packet = None
+  runner.collection_observations = CollectionObservations(runner.cfg, "cpu", 31)
+  runner._episode_id = torch.arange(BATCH)
+  runner._time_index = torch.zeros(BATCH, dtype=torch.long)
   runner._measurement_reset = torch.ones(BATCH, dtype=torch.bool)
   runner._posterior_ready = False
   runner._current_posterior = None
@@ -91,26 +96,30 @@ def _build_current(runner, **kwargs):
   )
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_collection_and_actual_imagined_adapter_share_identical_features(group):
   provider = _MeasurementPosterior()
   runner = _runner(group, provider=provider)
   runner.wm_env.posterior_provider = _MeasurementPosterior()
   before = torch.random.get_rng_state()
   collected = _build_current(runner)
-  imagined = runner.wm_env.reset(_batch())
+  replay = _batch()
+  replay["sensor_window"] = collected["history"].clone()
+  imagined = runner.wm_env.reset(replay)
   assert torch.equal(torch.random.get_rng_state(), before)
   assert torch.equal(collected["history"], imagined["history"])
   assert torch.equal(collected["goal_motion"], imagined["goal_motion"])
-  if group == "C":
+  if group == "belief":
     assert torch.equal(collected["task_uncertainty"], imagined["task_uncertainty"])
   else:
-    assert "task_uncertainty" not in collected.keys()
+    assert torch.count_nonzero(collected["task_uncertainty"][:, :45]) == 0
   _build_current(runner)
   assert len(provider.calls) == 1  # Same measurement must not advance the filter twice.
 
 
-@pytest.mark.parametrize("group,mode", [("A", "eval"), ("B", "train"), ("C", "train")])
+@pytest.mark.parametrize(
+  "group,mode", [("gt", "eval"), ("mean", "train"), ("belief", "train")]
+)
 def test_collection_requires_current_posterior_without_truth_fallback(group, mode):
   with pytest.raises(ValueError, match="[Pp]osterior"):
     _build_current(_runner(group, mode))
@@ -118,18 +127,19 @@ def test_collection_requires_current_posterior_without_truth_fallback(group, mod
 
 def test_c_collection_requires_covariance_but_b_does_not():
   def mean_only(**kwargs):
-    return PosteriorInput(_MeasurementPosterior()(**kwargs).mean)
+    posterior = _MeasurementPosterior()(**kwargs)
+    return PosteriorInput(posterior.state)
 
   with pytest.raises(ValueError, match="covariance"):
-    _build_current(_runner("C", provider=mean_only))
-  assert _build_current(_runner("B", provider=mean_only))["goal_motion"].shape == (
+    _build_current(_runner("belief", provider=mean_only))
+  assert _build_current(_runner("mean", provider=mean_only))["goal_motion"].shape == (
     BATCH,
-    700,
+    730,
   )
 
 
 def test_failed_posterior_input_can_retry_the_same_measurement():
-  runner = _runner("B")
+  runner = _runner("mean")
   history = runner._sim_history.clone()
   before = torch.random.get_rng_state()
   with pytest.raises(ValueError, match="[Pp]osterior"):
@@ -142,7 +152,7 @@ def test_failed_posterior_input_can_retry_the_same_measurement():
   )
   obs = _build_current(runner, posterior=posterior)
   assert runner._posterior_ready
-  assert torch.equal(obs["history"], history)
+  assert torch.equal(obs["history"][:, -1, :93], history[:, -1])
   assert torch.equal(torch.random.get_rng_state(), before)
 
 
@@ -201,7 +211,7 @@ class _PhysicalEnv:
 
 
 def _collection_runner(replay_mode):
-  runner = _runner("B", provider=_MeasurementPosterior())
+  runner = _runner("mean", provider=_MeasurementPosterior())
   runner.replay_mode = replay_mode
   runner.env = _PhysicalEnv(runner)
   runner.action_manager = runner.env.action_manager
@@ -374,8 +384,10 @@ def test_two_real_collection_steps_share_measurements_actions_and_reset_history(
   for step in range(2):
     measurement, previous_action, reset_mask = provider.calls[step]
     assert torch.equal(measurement, captured[step]["history"][:, -1, :64])
-    assert torch.equal(previous_action, captured[step]["history"][:, -1, 64:])
-    assert torch.equal(stored["actor_obs"][:, step], captured[step]["history"][:, -1])
+    assert torch.equal(previous_action, captured[step]["history"][:, -1, 64:93])
+    assert torch.equal(
+      stored["actor_obs"][:, step], captured[step]["history"][:, -1, :93]
+    )
     assert torch.equal(stored["prev_action"][:, step], previous_action)
     assert torch.equal(stored["action"][:, step], runner.env.actions[step])
     assert torch.equal(runner.env.actions[step], torch.full((BATCH, 29), 0.25))
@@ -392,7 +404,7 @@ def test_two_real_collection_steps_share_measurements_actions_and_reset_history(
 
 
 def test_json_roundtrip_preserves_complete_input_configuration():
-  cfg = _config("B")
+  cfg = _config("mean")
   cfg.process_noise = ProcessNoiseConfig(hidden_dims=(8,))
   raw = json.loads(json.dumps(asdict(cfg)))
   restored = load_runner_cfg({"runner_cfg": raw})
@@ -414,7 +426,7 @@ def test_serialized_input_config_cannot_silently_fill_semantic_defaults(key):
   ("section", "key"), [("mean", "window_frames"), ("cov", "pair_budget")]
 )
 def test_eit_fit_config_requires_both_complete_stage_configs(section, key):
-  raw = asdict(_config("B"))
+  raw = asdict(_config("mean"))
   del raw[section][key]
   with pytest.raises(ValueError, match="configuration fields"):
     load_runner_cfg({"runner_cfg": raw})
@@ -450,7 +462,7 @@ def test_incompatible_checkpoint_is_rejected_before_loading_parameters(mutation)
   actor = build_actor(runner.cfg, runner._wm, "cpu")
   checkpoint = copy.deepcopy(actor_checkpoint(actor, runner.cfg))
   if mutation == "group":
-    checkpoint["input_config"]["group"] = "B"
+    checkpoint["input_config"]["group"] = "mean"
   elif mutation == "noise":
     checkpoint["input_config"]["measurement_noise"]["gravity_std"] *= 2
   elif mutation == "version":

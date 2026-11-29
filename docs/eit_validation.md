@@ -1,6 +1,9 @@
 # 同一条轨迹上的 Tracking 与 Odometry 评测
 
-在仓库根目录运行下列命令。它读取 `eval_eit_validation.toml`，执行选中的策略，并生成两份报告、CSV 和图表。
+本文记录 v8 以前的实验协议，复现历史结果请使用对应的 Git 版本。当前评估入口见 [v8/v9 tracking](../README_eval.md)。
+
+
+在仓库根目录运行下列命令。历史入口读取该版本提供的评估配置，执行选中的策略，并生成两份报告、CSV 和图表。
 
 ```bash
 .venv/bin/python -m supermimic.scripts.eval_eit_validation run

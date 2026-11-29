@@ -139,7 +139,7 @@ def test_mixed_clip_starts_repeat_complete_last_frame_and_advance_belief():
   start = env.prepare_policy_starts(torch.arange(3), torch.zeros(3, dtype=torch.long))
   start.batch["motion_time"][:] = torch.tensor([1, 3, 9])
   obs = env.reset_prepared(start)
-  assert obs["critic"].shape == (3, 1291)
+  assert obs["critic"].shape == (3, 1320)
   for step in range(1, 6):
     actions = torch.full((3, 29), step * 0.01)
     obs, reward, _, _ = env.step(
@@ -148,7 +148,7 @@ def test_mixed_clip_starts_repeat_complete_last_frame_and_advance_belief():
     frames = torch.tensor([min(1 + step, 4), 4, 9])
     assert torch.equal(env.motion_times, frames)
     assert env.posterior_provider.state.time_index.tolist() == [step] * 3
-    torch.testing.assert_close(obs["history"][:, -1, -29:], actions)
+    torch.testing.assert_close(obs["history"][:, -1, 64:93], actions)
     assert torch.isfinite(reward).all()
     expected = env._aligned_reference_bodies(
       env.motion.body_state(frames), env.reference_alignment
@@ -243,13 +243,13 @@ def test_eit_critic_step_preflight_preserves_transition_for_retry(monkeypatch):
   provider_state = env.posterior_provider.state
   step = Mock(wraps=env._wm_step)
   monkeypatch.setattr(env, "_wm_step", step)
-  env.critic_input_config = CriticInputConfig(group="A")
+  env.critic_input_config = CriticInputConfig(group="gt")
   action = torch.zeros(1, 29)
   with pytest.raises(ValueError, match="disagree"):
     env.step(action)
   assert env.posterior_provider.state is provider_state
   assert env._pending_belief_step is not None
-  env.critic_input_config = CriticInputConfig(group="C")
+  env.critic_input_config = CriticInputConfig(group="belief")
   for name, value in original.items():
     torch.testing.assert_close(env.get_observations()[name], value)
   env.step(action)
@@ -285,7 +285,7 @@ def test_eit_critic_snapshot_contract_rejects_encoding_changes(change):
   snapshot = env.snapshot()
   state = env.posterior_provider.state
   if change == "scale":
-    env.critic_input_config = CriticInputConfig(group="C", mean_scales=(2.0, 1.0))
+    env.critic_input_config = CriticInputConfig(group="belief", mean_scales=(2.0, 1.0))
   else:
     snapshot["critic_config"]["version"] = "unknown_critic_version"
   with pytest.raises(ValueError, match="critic configuration"):

@@ -5,6 +5,7 @@ mean = "logs/eit_v8_three_methods_residual_Lafan_h32_2048envs_stride1/seed2027/m
 belief = "logs/eit_v8_three_methods_residual_Lafan_h32_2048envs_stride1/seed2027/belief-residual/training.pt"
 
 [study]
+external_measurement_hz = [0, 0.5, 2, 5] # 逐档评估；也可写单个频率，如 2.5。
 motion_files = [
   "data/motions/dance1_subject1.npz",
   "data/motions/dance1_subject2.npz",

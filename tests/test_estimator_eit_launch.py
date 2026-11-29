@@ -19,7 +19,7 @@ def config():
       "motion_file": "motions/*.npz",
       "experiment": "walk",
     },
-    "training": {"mean_lr": 0.003, "hidden_dims": [32, 16]},
+    "training": {"policy_version": "v9", "mean_lr": 0.003, "hidden_dims": [32, 16]},
     "methods": {
       "mean": {"gpus": [3, 1], "seeds": [9, 2, 4]},
       "belief": {"gpus": [1], "seeds": [2, 5]},
@@ -194,55 +194,28 @@ def test_retired_groups_rejected_by_launcher_and_worker(
   assert rejected.value.code == 2
 
 
-def test_checked_in_v7_config_has_four_variants_per_seed():
+@pytest.mark.parametrize("version", ["v8", "v9"])
+def test_checked_in_tracking_config_plans_matching_version(version):
   root = Path(__file__).resolve().parents[1]
-  with (root / "train_eit_v7.toml").open("rb") as stream:
+  with (root / f"train_eit_{version}.toml").open("rb") as stream:
     config = tomllib.load(stream)
   _, _, (prepare, train) = plan(config, root)
-
-  def commands(queues):
-    return [cmd for jobs in queues.values() for cmd in jobs]
-
-  jobs = commands(train)
-  by_seed = {}
-  for cmd in jobs:
-    seed = cmd[cmd.index("--seed") + 1]
-    group = cmd[cmd.index("--group") + 1]
-    mode = "residual" if "--residual-actor" in cmd else "direct"
-    assert Path(cmd[cmd.index("--output") + 1]).name == f"{group}-{mode}"
-    by_seed.setdefault(seed, []).append((group, mode))
-  assert by_seed and all(
-    sorted(variants)
-    == [
-      ("belief", "residual"),
-      ("gt", "residual"),
-      ("mean", "residual"),
-      ("prop_kp", "residual"),
-    ]
-    for variants in by_seed.values()
-  )
-  assert sorted(cmd[cmd.index("--seed") + 1] for cmd in commands(prepare)) == sorted(
-    by_seed
-  )
+  assert prepare and train
+  for queues in (prepare, train):
+    for commands in queues.values():
+      for cmd in commands:
+        assert f"--policy-version={version}" in cmd
+        assert cmd[cmd.index("--group") + 1] in ("gt", "mean", "belief")
 
 
-def test_preparation_requires_four_methods_only_for_seeds_with_baselines(
-  config, tmp_path
-):
-  config["methods"]["gt"] = {"gpus": [7], "seeds": [4]}
-  config["methods"]["prop_kp"] = {"gpus": [7], "seeds": [2, 4]}
-  _, _, (prepare, _) = plan(config, tmp_path)
-  jobs = [
-    (int(cmd[cmd.index("--seed") + 1]), cmd[cmd.index("--group") + 1], gpu)
-    for gpu, commands in prepare.items()
-    for cmd in commands
-  ]
-  assert sorted(jobs) == [
-    (2, "prop_kp", 1),
-    (4, "gt", 3),
-    (5, "mean", 1),
-    (9, "mean", 3),
-  ]
+@pytest.mark.parametrize("version", [None, "v5", "v6", "v7"])
+def test_launcher_rejects_retired_or_unversioned_config(config, tmp_path, version):
+  if version is None:
+    config["training"].pop("policy_version")
+  else:
+    config["training"]["policy_version"] = version
+  with pytest.raises(ValueError, match="policy_version"):
+    plan(config, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -474,4 +447,24 @@ def test_duplicate_validation_option_rejected(config, tmp_path):
   config["training"]["cov_validation_pairs"] = 8
   config["wm validation"] = {"cov_validation_pairs": 16}
   with pytest.raises(ValueError, match="Duplicate cov_validation_pairs"):
+    plan(config, tmp_path)
+
+
+@pytest.mark.parametrize(
+  "value, rates", [(7.5, (7.5, 7.5)), ([1, 4.5], (1, 4.5)), (0, (0, 0))]
+)
+def test_external_measurement_launch_rates(config, tmp_path, value, rates):
+  config["training"]["external_measurement_hz"] = value
+  _, _, queues = plan(config, tmp_path)
+  for queue in queues:
+    for commands in queue.values():
+      for cmd in commands:
+        assert f"--heading-min-hz={rates[0]}" in cmd
+        assert f"--heading-max-hz={rates[1]}" in cmd
+
+
+@pytest.mark.parametrize("value", [True, -1, 51, [5, 1], [1], float("nan")])
+def test_external_measurement_launch_rejects_invalid_rates(config, tmp_path, value):
+  config["training"]["external_measurement_hz"] = value
+  with pytest.raises(ValueError, match="external_measurement_hz"):
     plan(config, tmp_path)

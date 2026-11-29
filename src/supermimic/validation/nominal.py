@@ -44,10 +44,11 @@ class Scenario:
     return output / "episodes" / self.mode / self.clip / f"{self.seed}.npz"
 
 
-def read_settings(path, *, routes=ROUTES):
+def read_settings(path, *, routes, cfg=None):
   path = Path(path).resolve()
-  with path.open("rb") as stream:
-    cfg = tomllib.load(stream)
+  if cfg is None:
+    with path.open("rb") as stream:
+      cfg = tomllib.load(stream)
   checkpoints = {key: path.parent / p for key, p in cfg["checkpoints"].items()}
   if set(checkpoints) != {actor for actor, _ in routes.values()}:
     raise ValueError(
@@ -65,7 +66,7 @@ def read_settings(path, *, routes=ROUTES):
   return checkpoints, clips, seeds, path.parent / study["output"], cfg["execution"]
 
 
-def manifest_for(clips, seeds, checkpoints):
+def manifest_for(clips, seeds, checkpoints, routes):
   motions = []
   for p in clips:
     with np.load(p, allow_pickle=False) as motion:
@@ -78,7 +79,7 @@ def manifest_for(clips, seeds, checkpoints):
     checkpoints=checkpoints,
     motions=motions,
     seeds=seeds,
-    routes=ROUTES,
+    routes=routes,
     columns=FRAME_COLUMNS,
     friction=0.75,
     com_offset=[0.0] * 3,
@@ -102,7 +103,7 @@ def batches(groups, capacity, layout):
   if capacity < (len(groups[0]) if layout == "mixed" else 1):
     raise ValueError("Insufficient environment slots for one group of modes")
   if layout == "sequential":
-    for mode in ROUTES:
+    for mode in (scenario.mode for scenario in groups[0]):
       singles = [s for group in groups for s in group if s.mode == mode]
       for i in range(0, len(singles), capacity):
         yield singles[i : i + capacity]

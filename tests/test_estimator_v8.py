@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch.func import jacrev
 
+from supermimic import estimator_inputs
 from supermimic.belief import BeliefState
 from supermimic.collection_observations import CollectionObservations
 from supermimic.critic_inputs import CriticInputConfig, build_critic_features
@@ -26,11 +27,13 @@ from tests.test_estimator_belief_filter import _fixture
 from tests.test_estimator_eit_training import training
 
 
-def v8_training(group="belief", buffer_size=4, film_hidden_dims=(128, 64)):
+def v8_training(
+  group="belief", buffer_size=4, film_hidden_dims=(128, 64), *, version="v8"
+):
   base = training(group=group, buffer_size=buffer_size, replay_ratio=0)
   policy_cfg = base.policy.cfg
   runner = base.runner
-  runner.cfg.estimator_inputs = EITInputConfig(group=group, policy_version="v8")
+  runner.cfg.estimator_inputs = EITInputConfig(group=group, policy_version=version)
   runner.cfg.film_hidden_dims = film_hidden_dims
   runner.cfg.heading_dropout_probability = 0
   runner.cfg.heading_rate_hz = (5, 5)
@@ -45,6 +48,12 @@ def v8_training(group="belief", buffer_size=4, film_hidden_dims=(128, 64)):
     heading=FieldSpec(dtype=torch.float64),
     heading_valid=FieldSpec(dtype=torch.bool),
   )
+  runner._schema.pop("xy", None)
+  runner._schema.pop("xy_valid", None)
+  if version == "v9":
+    runner._schema.update(
+      xy=FieldSpec(2, torch.float64), xy_valid=FieldSpec(dtype=torch.bool)
+    )
   runner.replay_buffer = ReplayBuffer(
     runner._schema, buffer_size, 2, initial_prior=runner._wm.initial_prior
   )
@@ -97,6 +106,8 @@ def v8_training(group="belief", buffer_size=4, film_hidden_dims=(128, 64)):
         truncated=torch.zeros(2, dtype=torch.bool),
       )
     )
+    if version == "v9":
+      frame.update(dict(xy=self._v8_packet[2], xy_valid=self._v8_packet[3]))
     self.replay_buffer.insert(
       frame,
       head_priors=self.posterior_provider.state.head_priors,
@@ -180,10 +191,11 @@ def test_gt_noise_is_fixed_local_pose_and_body_velocity():
 
 
 @pytest.mark.parametrize("group", ["gt", "mean", "belief"])
-def test_collector_replay_history_training_and_restore(group, tmp_path):
-  loop = v8_training(group)
+@pytest.mark.parametrize("version", ["v8", "v9"])
+def test_collector_replay_history_training_and_restore(group, tmp_path, version):
+  loop = v8_training(group, version=version)
   bundle = loop.initialization_bundle()
-  assert bundle["version"] == "eit_initialization_v8"
+  assert bundle["version"] == f"eit_initialization_{version}"
   assert set(bundle["actors"]) == {"gt", "mean", "belief"}
   loop.load_initialization(bundle)
   for _ in range(7):
@@ -212,13 +224,13 @@ def test_collector_replay_history_training_and_restore(group, tmp_path):
   with (
     patch.object(
       runner.posterior_provider.estimator,
-      "correct_heading",
-      side_effect=AssertionError("imagined heading"),
+      "correct_heading" if version == "v8" else "correct_planar_kernel",
+      side_effect=AssertionError("imagined localization update"),
     ),
     patch.object(
       runner.wm_env.posterior_provider.estimator,
-      "correct_heading",
-      side_effect=AssertionError("imagined heading"),
+      "correct_heading" if version == "v8" else "correct_planar_kernel",
+      side_effect=AssertionError("imagined localization update"),
     ),
   ):
     metrics = loop.policy.update_from(starts, *noises)
@@ -228,7 +240,7 @@ def test_collector_replay_history_training_and_restore(group, tmp_path):
   path = tmp_path / "training.pt"
   torch.save(state, path)
   state = torch.load(path, weights_only=True)
-  restored = v8_training(group)
+  restored = v8_training(group, version=version)
   restored.load_state_dict(state)
   assert restored.policy.actor_steps == loop.policy.actor_steps
   assert restored.policy.critic.config.input_dim(100) == (
@@ -280,8 +292,9 @@ def test_v8_permissions_and_critic_belief_sensitivity():
     )
 
 
-def test_heading_schedule_dropout_frequency_partial_reset_and_rng():
-  loop = v8_training()
+@pytest.mark.parametrize("version", ["v8", "v9"])
+def test_heading_schedule_dropout_frequency_partial_reset_and_rng(version):
+  loop = v8_training(version=version)
   cfg = replace(
     loop.runner.cfg, heading_rate_hz=(2.5, 2.5), heading_dropout_probability=0
   )
@@ -291,9 +304,12 @@ def test_heading_schedule_dropout_frequency_partial_reset_and_rng():
   reset = torch.ones(3, dtype=torch.bool)
   packets = []
   for t in range(200):
-    _, valid = source.packet(
+    packet = source.packet(
       state, reset if t == 0 else ~reset, torch.full((3,), t), 0.02
     )
+    valid = packet[1]
+    if version == "v9":
+      assert torch.equal(packet[3], valid)
     packets.append(valid)
   assert torch.equal(torch.stack(packets).sum(0), torch.full((3,), 10))
   previous = source.phase.clone()
@@ -315,10 +331,10 @@ def test_heading_schedule_dropout_frequency_partial_reset_and_rng():
     replace(cfg, heading_dropout_probability=1), "cpu", 123
   )
   for t in (0, 1, 100, 999):
-    value, mask = dropout.packet(
+    packet = dropout.packet(
       state, reset if t == 0 else ~reset, torch.full((3,), t), 0.02
     )
-    assert not mask.any() and not value.any()
+    assert all(not field.any() for field in packet)
 
 
 @pytest.mark.parametrize("group", ["gt", "mean", "belief"])
@@ -471,6 +487,44 @@ def test_v8_normalization_counts_saved_errors_without_recomputing_gt_noise():
     assert torch.equal(value, loop.runner.collection_observations.state_dict()[name])
 
 
+def test_tracking_actor_reuses_constants_after_inference_and_checks_both_inputs():
+  runner = v8_training(version="v9").runner
+  config = replace(runner.cfg.estimator_inputs, covariance_scales=(1.1, 1.2, 1.3))
+  reference = runner._representation.reference_window(
+    runner.motion,
+    torch.zeros(2, dtype=torch.long),
+    EpisodeAlignment.identity(2, dtype=torch.float64),
+  )
+  _, belief, _, _ = _fixture(batch=2, dtype=torch.float64)
+  posterior = belief.to_actor_input()
+  estimator_inputs._tracking_encoding_constants.cache_clear()
+  with patch.object(
+    estimator_inputs,
+    "covariance_encoding_constants",
+    wraps=estimator_inputs.covariance_encoding_constants,
+  ) as build:
+    with torch.inference_mode():
+      first = estimator_inputs.build_actor_features(config, posterior, reference)
+    factor = posterior.factor.detach().requires_grad_()
+    second = estimator_inputs.build_actor_features(
+      config, replace(posterior, factor=factor), reference
+    )
+    torch.testing.assert_close(second, first)
+    (grad,) = torch.autograd.grad(second[1].sum(), factor)
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+    assert build.call_count == 1
+    with pytest.raises(ValueError, match="not representable"):
+      estimator_inputs.build_actor_features(
+        replace(config, covariance_std_floor=1e-200), posterior, reference
+      )
+    assert build.call_count == 2
+  for field in ("goal", "next_joint"):
+    invalid = torch.full_like(getattr(reference.local, field), float("nan"))
+    bad = replace(reference, local=replace(reference.local, **{field: invalid}))
+    with pytest.raises(ValueError, match="Non-finite"):
+      estimator_inputs.build_actor_features(config, posterior, bad)
+
+
 def test_v8_geometry_compiles_as_one_differentiable_graph():
   from supermimic.estimator_inputs import (
     covariance_encoding_constants,
@@ -540,20 +594,15 @@ def test_v8_shared_initialization_is_independent_of_generation_method(film_hidde
   assert len({_preparation_fingerprint(bundle) for bundle in bundles}) == 1
 
 
-@pytest.mark.parametrize("version", ["v7", "v8"])
-def test_checkpoint_before_configurable_film_still_restores(version):
+def test_v8_checkpoint_before_configurable_film_and_planar_noise_restores():
   from supermimic.runners.run_config import load_runner_cfg
 
-  loop = training() if version == "v7" else v8_training()
+  loop = v8_training()
   state = loop.state_dict()
   state["runner_config"].pop("film_hidden_dims")
-  if version == "v7":
-    for name in ("policy_version", "gt_pose_std", "gt_velocity_std"):
-      state["runner_config"]["estimator_inputs"].pop(name)
-    for name in ("heading_rate_hz", "heading_dropout_probability", "heading_std"):
-      state["runner_config"].pop(name)
+  state["runner_config"].pop("xy_std")
   loaded = load_runner_cfg({"runner_cfg": state["runner_config"]})
-  assert loaded.estimator_inputs.policy_version == version
+  assert loaded.estimator_inputs.policy_version == "v8"
   assert loaded.film_hidden_dims == (128, 64)
   loop.load_state_dict(state)
 

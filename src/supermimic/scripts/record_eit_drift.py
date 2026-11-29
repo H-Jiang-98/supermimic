@@ -19,6 +19,7 @@ from mjlab.asset_zoo.robots.unitree_g1.g1_constants import (
   KNEES_BENT_KEYFRAME,
 )
 
+from supermimic.eit_methods import METHODS
 from supermimic.runners.eit_inference import evaluation_config, load_hashed_checkpoint
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.scripts.check_estimator import stationary_motion
@@ -150,11 +151,13 @@ def record_and_score(
     if group in groups:
       raise ValueError(f"Duplicate diagnostic group {group}")
     if saved["stage"] != "policy":
-      raise ValueError("Drift comparison expects policy-stage A/B/C checkpoints")
+      raise ValueError(
+        "Drift comparison expects policy-stage gt/mean/belief checkpoints"
+      )
     groups[group] = {"checkpoint": str(path), "sha256": digest}
     del saved
-  if set(groups) != {"A", "B", "C"}:
-    raise ValueError("Supply exactly one checkpoint for each of A/B/C")
+  if set(groups) != set(METHODS):
+    raise ValueError("Supply exactly one checkpoint for each of gt/mean/belief")
   checkpoint = Path(checkpoint).resolve()
   source, source_digest = load_hashed_checkpoint(checkpoint, "cpu")
   source_cfg = evaluation_config(source)

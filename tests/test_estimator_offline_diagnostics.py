@@ -18,7 +18,7 @@ def _episode(length, x=0, reason="failure"):
   state = torch.zeros(length, 71)
   state[:, 0] = torch.arange(length) + x
   state[:, 3] = 1
-  sensor = torch.zeros(length, 93)
+  sensor = torch.zeros(length, 102)
   sensor[:, 2] = -1
   return {
     "env_id": int(x),
@@ -28,7 +28,9 @@ def _episode(length, x=0, reason="failure"):
     "prior_mean": state[0].clone(),
     "prior_covariance": torch.eye(70) * 0.01,
     "sensor": sensor,
-    "true_goal": torch.zeros(length, 700),
+    "heading": torch.zeros(length),
+    "heading_valid": torch.zeros(length, dtype=torch.bool),
+    "true_goal": torch.zeros(length, 733),
     "reward": torch.arange(1, length + 1).float(),
     "action": torch.zeros(length, 29),
     "sim_ctx": torch.zeros(length, 2),
@@ -92,11 +94,12 @@ def test_hard_return_uses_terminal_reward_and_separates_censored_values():
     3.0,
   ]
   estimator, _ = fixture(dtype=torch.float32)
-  critic = BeliefCritic("B", 2, (8,)).eval()
+  critic = BeliefCritic("mean", 2, (8,)).eval()
   with torch.no_grad():
     critic.mlp[-1].bias.fill_(8)
   record = {
     "actor_state_source": "posterior",
+    "external_std": 0.05,
     "episodes": [
       _episode(3),
       _episode(2, 1, "timeout"),
@@ -120,9 +123,10 @@ def test_record_rejects_cross_reset_and_missing_successors():
   saved = {"world_model": {"sim_context": ctx, "dynamics": {"metadata": {"dt": 0.02}}}}
   ep = _episode(3)
   record = {
-    "version": "eit_diagnostic_episodes_v1",
+    "version": "eit_diagnostic_episodes_v2",
     "source": "mujoco_evaluation",
     "split": "diagnostic",
+    "external_std": 0.05,
     "episodes": [ep],
     "sim_context": ctx,
     "control_dt": 0.02,

@@ -33,7 +33,7 @@ def test_real_and_imagined_rewards_use_20ms_successor(tmp_path, timeout):
   cfg.commands["motion"].motion_file = str(path)
   cfg.commands["motion"].sampling_mode = "start"
   runner_cfg = SuperMimicRunnerCfg.for_estimator_inputs(
-    "A",
+    "gt",
     dynamics_hidden_dims=(16,),
     actor_hidden_dims=(16,),
     buffer_size=2,

@@ -229,7 +229,7 @@ class ReplayBuffer:
   def _validate_frame(self, frame: TensorDict, previous: TensorDict | None = None):
     """Validate one stored-dtype frame and its newly recorded successor edge."""
     invalid = {}
-    for field in ("state", "action", "sim_ctx", "tracking_error", "heading"):
+    for field in ("state", "action", "sim_ctx", "tracking_error", "heading", "xy"):
       if field in frame.keys():
         invalid[f"Non-finite replay {field}"] = ~torch.isfinite(frame[field]).all()
     if "episode_id" in frame.keys():
@@ -547,9 +547,11 @@ class ReplayBuffer:
     """Only the H successor packet flags are needed to plan a whole sampled batch."""
     rows, slots = starts.unbind(1)
     steps = torch.arange(1, horizon + 1, device=slots.device)
-    return self._storage["heading_valid"][
-      rows[:, None], (slots[:, None] + steps) % self.buffer_size
-    ]
+    index = rows[:, None], (slots[:, None] + steps) % self.buffer_size
+    valid = self._storage["heading_valid"][index]
+    if "xy_valid" in self._storage.keys():
+      valid = valid | self._storage["xy_valid"][index]
+    return valid
 
   @torch.no_grad()
   def covariance_windows(self, starts, horizon):
@@ -559,7 +561,13 @@ class ReplayBuffer:
     rows, slots = starts.unbind(1)
     pslots = (cache.frame_sequences[slots] // cache.stride) % cache.capacity
     frames = self._storage.select(
-      "state", "action", "sim_ctx", "actor_obs", "heading", "heading_valid"
+      "state",
+      "action",
+      "sim_ctx",
+      "actor_obs",
+      "heading",
+      "heading_valid",
+      *(("xy", "xy_valid") if "xy" in self._storage.keys() else ()),
     )[
       rows[:, None],
       (slots[:, None] + torch.arange(horizon + 1, device=slots.device))

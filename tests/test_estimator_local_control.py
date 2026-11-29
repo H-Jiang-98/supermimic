@@ -7,12 +7,11 @@ from supermimic.belief import GaussianStatePrior
 from supermimic.estimator_inputs import EITInputConfig
 from supermimic.local_control import (
   OFFSETS,
-  local_covariance_features,
   local_state,
   motion_reference,
   projected_factor,
 )
-from supermimic.models import LocalMotionActor
+from supermimic.models import TrackingMotionActor
 from supermimic.tasks.task_spec import make_estimator_motion_task
 from supermimic.utils.helpers import matrix_to_quat
 from supermimic.utils.lie_state import boxplus, exp, local_error, so3_exp
@@ -26,10 +25,6 @@ def test_local_covariance_jacobian_and_independent_prior():
   factor = torch.randn(70, 70, dtype=zero.dtype).tril()
   projected = jac @ factor
   torch.testing.assert_close(projected_factor(state, factor), projected)
-  rows, cols = torch.tril_indices(68, 68)
-  torch.testing.assert_close(
-    local_covariance_features(state, factor), (projected @ projected.T)[rows, cols]
-  )
   truth = state.to_full().clone()
   prior = GaussianStatePrior()
 
@@ -86,7 +81,7 @@ def test_residual_pd_and_actor_covariance_permissions():
   q0 = torch.linspace(-0.6, 0.3, 29)
   scale = torch.linspace(0.1, 1.7, 29)
   args = dict(
-    obs_dim=93,
+    obs_dim=102,
     action_dim=29,
     task_specs=[make_estimator_motion_task(730)],
     slot_mix={"motion": 1.0},
@@ -94,20 +89,19 @@ def test_residual_pd_and_actor_covariance_permissions():
     hidden_dims=(32, 16),
     latent_bc_weight=0.0,
     history_length=5,
-    context_dim=33,
     action_scale=scale,
     action_offset=q0,
   )
-  mean = LocalMotionActor(
+  mean = TrackingMotionActor(
     inputs=EITInputConfig(group="mean", residual_actor=True), **args
   )
-  belief = LocalMotionActor(
+  belief = TrackingMotionActor(
     inputs=EITInputConfig(group="belief", residual_actor=True), **args
   )
-  goal, history = torch.randn(2, 730), torch.randn(2, 5, 93)
-  condition = torch.randn(2, 68 * 2 + 33 + 2346 + 29)
+  goal, history = torch.randn(2, 730), torch.randn(2, 5, 102)
+  condition = torch.randn(2, 45 + 29)
   other = condition.clone()
-  other[:, 169:-29] += 1
+  other[:, :45] += 1
   with torch.no_grad():
     mean.film[-1].weight.normal_(std=0.1)
     belief.load_state_dict(mean.state_dict())

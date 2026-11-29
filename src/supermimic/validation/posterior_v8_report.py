@@ -172,6 +172,14 @@ def score(data, dt, hz, heading_std):
       ("scheduled", "usable", "fused"), (scheduled, usable, fused), strict=True
     )
   }
+  if data.shape[1] == 84:
+    xy_used = data[:-1, 81].astype(bool)
+    if np.any(xy_used & ~scheduled):
+      raise ValueError("Unexpected XY correction on an unscheduled frame")
+    packet["xy_fused"] = int(xy_used.sum())
+    for stage, col in (("before", 82), ("after", 24)):
+      difference = data[:-1, col : col + 2][xy_used] - data[:-1, 9:11][xy_used]
+      packet[f"xy_{stage}_sse"] = np.square(difference.astype(float)).sum()
   packet["nis_sum"] = nis.sum()
   events = {
     stage: sumstats(np.rad2deg(e[fused]), np.rad2deg(s[fused]))
@@ -236,7 +244,7 @@ def build_report(folder):
   ages = []
   events = []
   for hz in base["frequencies"]:
-    shard = folder / f"{hz:g}Hz"
+    shard = folder / f"{hz}Hz"
     manifest = load_manifest(shard)
     if manifest["study_identity"] != base["identity"] or manifest["heading_hz"] != hz:
       raise ValueError("Wrong frequency or study")
@@ -300,7 +308,7 @@ def build_report(folder):
           index = (mode, component, metric)
           if hz == 0:
             cal_baseline[index] = samples
-          else:
+          elif index in cal_baseline:
             delta = samples - cal_baseline[index]
             valid = delta[1:][np.isfinite(delta[1:])]
             lo, hi = np.quantile(valid, [0.025, 0.975]) if len(valid) else (None, None)
@@ -324,6 +332,13 @@ def build_report(folder):
           mean_nis=counts["nis_sum"] / counts["fused"] if counts["fused"] else None,
         )
       )
+      if "xy_std" in manifest:
+        used = counts["xy_fused"]
+        packets[-1]["xy_fused"] = int(used)
+        for stage in ("before", "after"):
+          packets[-1][f"xy_{stage}_rmse_m"] = (
+            np.sqrt(counts[f"xy_{stage}_sse"] / used) if used else None
+          )
       for k, v in event_sums.items():
         events.append(dict(**key, stage=k, **calibration_row(v)))
       for k, v in sorted(age_sums.items()):
@@ -377,6 +392,28 @@ def build_report(folder):
               )
   out = folder / "posterior-report"
   out.mkdir(exist_ok=True)
+  empty_fields = {
+    "paired": (
+      "heading_hz",
+      "mode",
+      "status",
+      "episodes",
+      "metric",
+      "delta_vs_zero",
+      "lo",
+      "hi",
+    ),
+    "calibration-paired": (
+      "heading_hz",
+      "mode",
+      "training_steps",
+      "component",
+      "metric",
+      "delta_vs_zero",
+      "lo",
+      "hi",
+    ),
+  }
   for name, table in (
     ("episodes", rows),
     ("calibration", calibration),
@@ -387,7 +424,7 @@ def build_report(folder):
     ("packet-update", events),
     ("packet-age", ages),
   ):
-    write_csv(out / f"{name}.csv", table)
+    write_csv(out / f"{name}.csv", table, empty_fields=empty_fields.get(name, ()))
   plot_reports(out, base, calibration, summary, packets, events, ages)
   atomic_json(
     out / "validation.json",
@@ -430,7 +467,12 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
     ax.set_title(title)
     ax.grid(alpha=0.2)
     if x == "heading_hz":
-      ax.set(xticks=hz, xlabel="Heading frequency (Hz)")
+      ax.set(
+        xticks=hz,
+        xlabel="Localization frequency (Hz)"
+        if "xy_std" in base
+        else "Heading frequency (Hz)",
+      )
 
   for name, components in (("observable", COMP[:6]), ("xy-yaw", COMP[6:])):
     fig = figure((3.2 * len(components), 8))
@@ -495,8 +537,12 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
     ncols=len(modes),
   )
   finish(fig, out / "odometry.png")
-  fig = figure((14, 10))
-  axs = fig.subplots(3, 3)
+  positive = [rate for rate in hz if rate > 0]
+  nrows = 1 + 2 * ((len(positive) + 2) // 3)
+  fig = figure((14, 3.5 * nrows))
+  axs = fig.subplots(nrows, 3, squeeze=False)
+  for ax in axs[1:].flat:
+    ax.set_visible(False)
   for ax, stage in zip(axs[0, :2], ("before", "after"), strict=True):
     used = [r for r in events if r["stage"] == stage]
     draw(ax, used, "heading_hz", "rmse", stage + " fusion yaw RMSE (deg)")
@@ -510,7 +556,11 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
     )
   draw(axs[0, 2], packets, "heading_hz", "mean_nis", "Heading innovation NIS")
   axs[0, 2].axhline(1, color="black", ls="--")
-  for ax, h in zip(axs[1], (f for f in hz if f), strict=True):
+  for index, h in enumerate(positive):
+    row, col = divmod(index, 3)
+    ax, coverage_ax = axs[1 + 2 * row : 3 + 2 * row, col]
+    ax.set_visible(True)
+    coverage_ax.set_visible(True)
     used = [
       dict(r, age=float(r["age_bin_start_s"]))
       for r in ages
@@ -518,7 +568,6 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
     ]
     draw(ax, used, "age", "rmse", f"{h:g} Hz: yaw RMSE (deg)")
     ax.set_xlabel("Time since fusion, bin lower edge (s)")
-    coverage_ax = axs[2, list(hz[1:]).index(h)]
     draw(coverage_ax, used, "age", "coverage2_pct", f"{h:g} Hz: yaw 2σ coverage (%)")
     coverage_ax.axhline(95.45, ls="--", color="black", lw=1)
     coverage_ax.set(xlabel="Time since fusion, bin lower edge (s)", ylim=(0, 103))

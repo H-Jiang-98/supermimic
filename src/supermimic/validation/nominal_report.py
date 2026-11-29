@@ -89,9 +89,9 @@ def estimates(episodes, weights):
   return result
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, *, empty_fields=()):
   with path.open("w", newline="") as stream:
-    writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+    writer = csv.DictWriter(stream, fieldnames=list(rows[0]) if rows else empty_fields)
     writer.writeheader()
     writer.writerows(rows)
 

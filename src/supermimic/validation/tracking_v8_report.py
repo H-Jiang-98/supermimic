@@ -35,7 +35,14 @@ def verify_pilot(directory, manifest, records, paired_noise):
     if scenario.mode == "GT":
       expected = np.zeros(n, dtype=bool)
     with np.load(scenario.path(directory / "controls"), allow_pickle=False) as audit:
-      np.testing.assert_array_equal(audit["heading_applied"], expected)
+      if "xy_std" in manifest:
+        for key in ("heading_applied", "xy_applied"):
+          if np.any(audit[key] & ~expected):
+            raise ValueError(f"Unscheduled localization correction in {scenario}")
+        packet_count += int((audit["heading_applied"] | audit["xy_applied"]).sum())
+      else:
+        packet_count += int(expected.sum())
+        np.testing.assert_array_equal(audit["heading_applied"], expected)
       noise = audit["noise"]
       other = paired_noise.get((scenario.clip, scenario.seed), noise)
       shared = min(n, len(other))
@@ -43,7 +50,6 @@ def verify_pilot(directory, manifest, records, paired_noise):
       paired_noise[scenario.clip, scenario.seed] = noise if n >= len(other) else other
       if not np.isfinite(audit["actions"]).all():
         raise ValueError(f"Invalid pilot actions in {scenario}")
-    packet_count += int(expected.sum())
   return packet_count
 
 
@@ -56,7 +62,7 @@ def frequency_report(folder):
   baseline = {}
   packet_counts, paired_noise = {}, {}
   for hz in freqs:
-    directory = folder / f"{hz:g}Hz"
+    directory = folder / f"{hz}Hz"
     manifest = load_manifest(directory)
     if manifest["study_identity"] != base["identity"] or manifest["heading_hz"] != hz:
       raise ValueError(f"Wrong heading condition in {directory}")
@@ -67,7 +73,7 @@ def frequency_report(folder):
     stats = {
       mode: estimates(list(group.values()), weights) for mode, group in data.items()
     }
-    if hz == 0:
+    if hz == freqs[0]:
       baseline = stats
     else:
       stats["GT"] = baseline["GT"]
@@ -76,7 +82,7 @@ def frequency_report(folder):
         heading_hz=hz,
         mode=mode,
         scenarios=len(base["motions"]) * len(base["seeds"]),
-        trajectory_source_hz=0 if mode == "GT" else hz,
+        trajectory_source_hz=freqs[0] if mode == "GT" else hz,
       )
       for key, samples in metrics.items():
         ci = interval(samples)
@@ -88,7 +94,7 @@ def frequency_report(folder):
       ("Mean minus GT-Estimated", stats["Mean-in-Loop"], stats["GT-Estimated"]),
       ("Belief minus Mean", stats["Belief-in-Loop"], stats["Mean-in-Loop"]),
     ]
-    if hz:
+    if hz and freqs[0] == 0:
       contrasts.extend(
         (mode + " minus 0 Hz", values, baseline[mode])
         for mode, values in stats.items()
@@ -121,11 +127,11 @@ def frequency_report(folder):
       tracking=rows,
     ),
   )
-  plot_frequency_tracking(folder, rows, freqs, base["routes"])
+  plot_frequency_tracking(folder, rows, freqs, base["routes"], planar="xy_std" in base)
   print(f"{len(episodes)} unique episodes: {folder / 'tracking.csv'}", flush=True)
 
 
-def plot_frequency_tracking(folder, rows, freqs, modes):
+def plot_frequency_tracking(folder, rows, freqs, modes, *, planar=False):
   metrics = (
     ("mpjpe_cm_mean", "Local MPJPE (cm)"),
     ("height_cm_mean", "Height error (cm)"),
@@ -148,7 +154,11 @@ def plot_frequency_tracking(folder, rows, freqs, modes):
         alpha=0.1,
         color=line.get_color(),
       )
-    ax.set(title=title, xticks=freqs, xlabel="Heading frequency (Hz)")
+    ax.set(
+      title=title,
+      xticks=freqs,
+      xlabel="Localization frequency (Hz)" if planar else "Heading frequency (Hz)",
+    )
     axes_style(ax, "y")
   handles, labels = fig.axes[0].get_legend_handles_labels()
   fig.legend(

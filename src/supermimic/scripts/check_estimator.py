@@ -63,7 +63,7 @@ def main():
     env = create_env(cfg, 2, args.device)
     try:
       runner_cfg = SuperMimicRunnerCfg.for_estimator_inputs(
-        "C",
+        "belief",
         dynamics_hidden_dims=(32, 32),
         actor_hidden_dims=(32, 16),
         process_noise=ProcessNoiseConfig(hidden_dims=(16,)),

@@ -40,7 +40,7 @@ def graph_policy(tmp_path):
     integrated=False,
     residual_actor=False,
     samples=2,
-    policy_version="v7",
+    policy_version="v9",
     film_hidden_dims=(128, 64),
   ):
     torch.manual_seed(2027)
@@ -183,9 +183,13 @@ def test_graph_updates_match_eager_and_stop_python_rollout(
     previous_metrics = actual, deepcopy(actual)
     if step == 3:
       assert policy._policy_graph.captures == 1
-      addresses = [p.grad.data_ptr() for p in policy.actor.parameters()]
+      addresses = [
+        p.grad.data_ptr() for p in policy.actor.parameters() if p.grad is not None
+      ]
     if step > 3:
-      assert addresses == [p.grad.data_ptr() for p in policy.actor.parameters()]
+      assert addresses == [
+        p.grad.data_ptr() for p in policy.actor.parameters() if p.grad is not None
+      ]
     # These live buffers can change between updates without recapture.
     with torch.no_grad():
       for learner in (policy, reference):
@@ -332,9 +336,9 @@ def test_collection_and_normalization_between_updates_reuse_graph(graph_policy):
   for _ in range(4):
     policy.update_from(starts, *policy.draw_noises(starts))
   captured = policy._policy_graph
-  aux_before = policy.actor._aux_loss
+  count = policy.actor.obs_normalizer.count.clone()
   training.run_step()
-  assert policy.actor._aux_loss is not aux_before
+  assert policy.actor.obs_normalizer.count > count
   model = policy.wm_env.dynamics
   model.begin_write()
   with torch.no_grad():
@@ -413,7 +417,7 @@ def test_optimizer_learning_rates_are_live_or_recaptured(graph_policy):
 @pytest.mark.filterwarnings("error:The AccumulateGrad node")
 @pytest.mark.parametrize(
   "policy_version,group",
-  [("v7", "belief"), ("v8", "gt"), ("v8", "mean"), ("v8", "belief")],
+  [("v9", "belief"), ("v8", "gt"), ("v8", "mean"), ("v8", "belief")],
 )
 def test_online_model_policy_graph_save_and_resume(
   graph_policy, tmp_path, policy_version, group
@@ -464,9 +468,8 @@ def test_online_model_policy_graph_save_and_resume(
   assert policy._policy_graph.replay_calls > 1
 
 
-@pytest.mark.parametrize("group", ["prop_kp", "gt"])
-def test_baseline_replay_posterior_independence(graph_policy, group):
-  policy, starts = graph_policy(group)
+def test_baseline_replay_posterior_independence(graph_policy):
+  policy, starts = graph_policy("gt")
   env = policy.wm_env
   # Disallow access to the entire imagined filter, including graph eligibility
   # and capture-state checks. Real collection already ran with its own filter.
@@ -490,12 +493,19 @@ def test_baseline_replay_posterior_independence(graph_policy, group):
     with patch.object(policy, "_decode", record):
       result = policy._rollout_result(
         batch.repeat_interleave(policy.cfg.num_samples),
-        *(noise.flatten(1, 2) for noise in noises),
+        *(noise.flatten(1, 2) for noise in noises[:2]),
         policy.cfg.horizon,
+        noises[2].flatten(1, 2),
       )
     assert not result.invalid.any()
     gradients = torch.autograd.grad(
-      result.returns.sum(), tuple(policy.actor.parameters())
+      result.returns.sum(),
+      tuple(
+        p
+        for opt in policy.actor_optimizers
+        for group in opt.param_groups
+        for p in group["params"]
+      ),
     )
     assert any(value.any() for value in gradients)
     return actions, result.returns.detach(), gradients
@@ -505,17 +515,18 @@ def test_baseline_replay_posterior_independence(graph_policy, group):
   cache["posterior_mean"].fill_(float("nan"))
   cache["posterior_sqrt_tril"].fill_(float("nan"))
   actual = trace()
-  torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+  torch.testing.assert_close(actual[:2], ref[:2], rtol=0, atol=0)
+  # The encoder gradient accumulates into repeated motion frames on CUDA.
+  torch.testing.assert_close(actual[2], ref[2], rtol=1e-5, atol=1e-7)
   policy.update_from(starts, *noises)
   assert policy.actor_steps == 1
 
 
-@pytest.mark.parametrize("group", ["prop_kp", "gt"])
-def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy, group):
-  policy, starts = graph_policy(group)
+def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy):
+  policy, starts = graph_policy("gt")
   env = policy.wm_env
-  process, measurement = (n[:, :, 0] for n in policy.draw_noises(starts))
-  prepared = prepare_rollout(env, starts, 2, process, measurement)
+  process, measurement, gt_noise = (n[:, :, 0] for n in policy.draw_noises(starts))
+  prepared = prepare_rollout(env, starts, 2, process, measurement, gt_noise)
   provider = env.posterior_provider
   generation = provider.generation
   for attached in (True, False):
@@ -532,9 +543,12 @@ def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy, gro
         state, reward, done, _ = imagine_step(
           env, prepared, state, action, noise, measurement[t], t
         )
-        with torch.profiler.profile(
-          activities=[torch.profiler.ProfilerActivity.CPU]
-        ) as prof:
+        with (
+          patch("torch.randn_like", return_value=gt_noise[t]),
+          torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+          ) as prof,
+        ):
           obs, actual_reward, actual_done, _ = env.step(
             action, process_noise=noise, measurement_noise=measurement[t]
           )
@@ -545,14 +559,13 @@ def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy, gro
     assert provider.generation == generation
 
 
-@pytest.mark.parametrize("group", ["prop_kp", "gt"])
 @pytest.mark.parametrize("residual,samples", [(True, 1), (False, 2)])
-def test_compiled_baseline_graph_matches_eager(graph_policy, group, residual, samples):
+def test_compiled_baseline_graph_matches_eager(graph_policy, residual, samples):
   policy, starts = graph_policy(
-    group, compiled=True, residual_actor=residual, samples=samples
+    "gt", compiled=True, residual_actor=residual, samples=samples
   )
   policy.wm_env.posterior_provider = None
-  reference = reference_for(policy)
+  reference = reference_for(policy, compiled=True)
   for _ in range(5):
     noises = policy.draw_noises(starts)
     reference.draw_noises(starts)
@@ -599,8 +612,7 @@ def test_v8_complete_graph_update_matches_uncaptured(
     a = policy.update_from(starts, *noise)
     b = reference.update_from(starts, *noise)
     torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-3, equal_nan=True)
-    # GT/mean bypass FiLM; capture preallocates zero grads where eager leaves None.
-    assert_policy_close(policy, reference, check_gradients=group == "belief")
+    assert_policy_close(policy, reference)
     starts.batch["sensor_window"][:, :, 93:].add_(0.001)
   assert policy._policy_graph.captures == 1
   assert policy._policy_graph.replay_calls == 3

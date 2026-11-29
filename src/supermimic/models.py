@@ -620,68 +620,11 @@ class MultiEncoderAE(nn.Module):
       self.goal_normalizers[name].update(obs_td[f"goal_{name}"][lo:hi])
 
 
-class LocalMotionActor(MultiEncoderAE):
-  """Single motion encoder and a posterior-conditioned decoder shared by v7 methods."""
-
-  def __init__(self, *, inputs, context_dim, action_scale, action_offset, **kwargs):
-    from supermimic.local_control import LOCAL_DIM, VECH_DIM
-
-    condition_dim = 2 * LOCAL_DIM + context_dim + VECH_DIM
-    super().__init__(uncertainty_dim=kwargs["latent_dim"] + condition_dim, **kwargs)
-    self.condition_normalizer = _CudaGraphNormalization(condition_dim)
-    self.state_width = 2 * LOCAL_DIM
-    self.uses_local_state = inputs.group != "prop_kp"
-    self.uses_covariance = inputs.uses_uncertainty
-    self.residual_actor = inputs.residual_actor
-    self.covariance_start = condition_dim - VECH_DIM
-    if (action_scale == 0).any() or not torch.isfinite(action_scale).all():
-      raise ValueError("Local action scale must be finite and nonzero")
-    self.register_buffer("action_scale", action_scale.detach().clone())
-    self.register_buffer("action_offset", action_offset.detach().clone())
-
-  def encode_goal(self, goal):
-    return torch.tanh(self.encoders["motion"](self.goal_normalizers["motion"](goal)))
-
-  def decode_goal(self, latent, history, condition):
-    raw, next_joint = condition.split(
-      (self.condition_normalizer._mean.shape[-1], 29), -1
-    )
-    normalized = self.condition_normalizer(raw)
-    state = normalized[..., : self.state_width]
-    context = normalized[..., self.state_width : self.covariance_start]
-    covariance = normalized[..., self.covariance_start :]
-    film_input = torch.cat(
-      (
-        latent,
-        state if self.uses_local_state else torch.zeros_like(state),
-        context,
-        covariance if self.uses_covariance else torch.zeros_like(covariance),
-      ),
-      -1,
-    )
-    gamma, beta = self.film(film_input).chunk(2, -1)
-    main = torch.cat((latent, self.obs_normalizer(history).flatten(-2)), -1)
-    hidden = self.decoder[1](self.decoder[0](main)) * (1 + gamma) + beta
-    for layer in self.decoder[2:]:
-      hidden = layer(hidden)
-    if self.residual_actor:
-      hidden = hidden + (next_joint - self.action_offset) / self.action_scale
-    return hidden, gamma, beta
-
-  def forward_with_aux(self, obs_td):
-    action, _, _ = self.decode_goal(
-      self.encode_goal(obs_td["goal_motion"]),
-      obs_td["history"],
-      obs_td["task_uncertainty"],
-    )
-    return action, action.new_zeros(action.shape[0])
-
-
-class TrackingMotionActor(LocalMotionActor):
+class TrackingMotionActor(MultiEncoderAE):
   """v8 shared motion/history decoder; only belief enables the 45-channel FiLM."""
 
-  def __init__(self, *, inputs, context_dim, action_scale, action_offset, **kwargs):
-    MultiEncoderAE.__init__(self, uncertainty_dim=45, **kwargs)
+  def __init__(self, *, inputs, action_scale, action_offset, **kwargs):
+    super().__init__(uncertainty_dim=45, **kwargs)
     self.uses_covariance = inputs.uses_uncertainty
     self.residual_actor = inputs.residual_actor
     if (action_scale == 0).any() or not torch.isfinite(action_scale).all():
@@ -707,3 +650,14 @@ class TrackingMotionActor(LocalMotionActor):
     if self.residual_actor:
       hidden = hidden + (condition[..., -29:] - self.action_offset) / self.action_scale
     return hidden, gamma, beta
+
+  def encode_goal(self, goal):
+    return torch.tanh(self.encoders["motion"](self.goal_normalizers["motion"](goal)))
+
+  def forward_with_aux(self, obs_td):
+    action, _, _ = self.decode_goal(
+      self.encode_goal(obs_td["goal_motion"]),
+      obs_td["history"],
+      obs_td["task_uncertainty"],
+    )
+    return action, action.new_zeros(action.shape[0])

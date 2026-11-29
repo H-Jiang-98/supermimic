@@ -7,13 +7,6 @@ import torch
 from torch.autograd import gradcheck, gradgradcheck
 
 from supermimic.belief import BeliefState
-from supermimic.estimator_inputs import (
-  EITInputConfig,
-  PosteriorInput,
-  ReferenceWindow,
-  RpvState,
-  build_actor_features,
-)
 from supermimic.representations import GenCoordRepresentation
 from supermimic.utils.lie_state import (
   LieState,
@@ -230,26 +223,8 @@ def test_belief_projection_features_and_tensor_lifecycle():
   belief = BeliefState(state, covariance.requires_grad_())
   belief.validate()
   projected = belief.to_actor_input()
-  explicit = PosteriorInput(
-    RpvState(state.rotation, state.position, state.world_velocity),
-    covariance[:, :9, :9],
-    state=state,
-  )
-  references = ReferenceWindow(
-    torch.zeros(2, 10, 29, dtype=covariance.dtype),
-    torch.ones(2, 10, 29, dtype=covariance.dtype),
-    state.rotation[:, None].expand(-1, 10, -1, -1),
-    state.position[:, None].expand(-1, 10, -1),
-    state.world_velocity[:, None].expand(-1, 10, -1),
-  )
-  actual = build_actor_features(
-    EITInputConfig(group="C"), explicit.mean, projected, references
-  )
-  expected = build_actor_features(
-    EITInputConfig(group="C"), explicit.mean, explicit, references
-  )
-  for a, e in zip(actual, expected, strict=True):
-    torch.testing.assert_close(a, e)
+  assert projected.state is belief.mean and projected.factor is belief.covariance_sqrt
+  torch.testing.assert_close(belief.covariance_rpv, covariance[:, :9, :9])
   clone = belief.clone()
   assert clone.covariance.data_ptr() != belief.covariance.data_ptr()
   assert clone.mean.position.data_ptr() != belief.mean.position.data_ptr()

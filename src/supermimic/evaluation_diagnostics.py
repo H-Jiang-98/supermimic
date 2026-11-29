@@ -5,7 +5,7 @@ from collections import defaultdict
 
 import torch
 
-from supermimic.estimator_inputs import RpvState, build_motion_goal
+from supermimic.local_control import privileged_goal
 from supermimic.utils.lie_state import LieState
 
 # 0.95 quantiles of chi-square with 0..9 degrees of freedom.
@@ -151,22 +151,19 @@ class EpisodeRecorder:
     reference = rep.reference_window(
       command.motion, command.time_steps, command.reference_alignment
     )
-    if reference.local is None:
-      goal, _, _ = build_motion_goal(
-        RpvState(truth.rotation, truth.position, truth.world_velocity), reference
-      )
-    else:
-      from supermimic.local_control import privileged_goal
-
-      goal = privileged_goal(truth, reference)
+    goal = privileged_goal(truth, reference)
     values = {
       "time_index": state.time_index,
       "full_state": obs["full_state"],
       "sensor": policy.history[:, -1],
+      "heading": policy._packet[0],
+      "heading_valid": policy._packet[1],
       "action": actions,
       "sim_ctx": state.context,
       "true_goal": goal,
     }
+    if len(policy._packet) == 4:
+      values.update(xy=policy._packet[2], xy_valid=policy._packet[3])
     rows = active.nonzero().flatten().tolist()
     for name, tensor in values.items():
       for row, value in zip(rows, tensor[active].detach().cpu(), strict=True):

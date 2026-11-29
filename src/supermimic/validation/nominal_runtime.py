@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import asdict, replace
 from itertools import groupby
 from math import ceil
@@ -18,13 +19,7 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 
 from supermimic.belief import BeliefState
 from supermimic.estimator import LieBeliefFilter, belief_invalid
-from supermimic.estimator_inputs import local_actor_features
-from supermimic.local_control import (
-  VECH_DIM,
-  local_covariance_features,
-  local_state,
-  motion_reference,
-)
+from supermimic.estimator_inputs import v8_actor_features
 from supermimic.motion_command import MotionCommand, MotionCommandCfg
 from supermimic.motion_loader import MotionLoader
 from supermimic.representations import GenCoordRepresentation
@@ -36,7 +31,6 @@ from supermimic.utils.lie_state import LieState
 from supermimic.validation.batched import CapturedFilter, isolate_belief, noise_block
 from supermimic.validation.config import StudyConfig
 from supermimic.validation.domains import apply_domains
-from supermimic.validation.nominal import ROUTES
 from supermimic.validation.nominal_metrics import frame_scores, reward_terms
 from supermimic.validation.nominal_posterior import (
   MODE,
@@ -65,16 +59,13 @@ def contiguous_groups(rows, key):
     offset = stop
 
 
-class NominalRuntime:
-  routes = ROUTES
-  v8_tracking = False
-
+class NominalRuntime(ABC):
   @torch.no_grad()
   def __init__(
     self, paths, manifest, saved, device, capacity, largest_cohort, compile_filter=True
   ):
     self.cfg = cfg = StudyConfig(device=device, num_envs=capacity, evaluation_seed=0)
-    self.routes = manifest.get("routes", self.routes)
+    self.routes = manifest["routes"]
     self.manifest = manifest
     self.device = device
     self.motions = {m["name"]: m for m in manifest["motions"]}
@@ -109,7 +100,7 @@ class NominalRuntime:
     kappa_o = manifest.get("kappa_o", 1)
     self.use_graph = device.startswith("cuda")
     for key, checkpoint in saved.items():
-      cfg_model = evaluation_config(checkpoint, v8_tracking=self.v8_tracking)
+      cfg_model = evaluation_config(checkpoint)
       assert cfg_model.estimator_inputs is not None
       wm, actor = load_evaluation_models(self.env, cfg_model, checkpoint, device)
       self.actors[key], self.wms[key] = actor, wm
@@ -153,12 +144,10 @@ class NominalRuntime:
       key, estimator = self.routes[mode]
       i = modes[mode].start
       row = slice(i, i + 1)
-      inputs = self.inputs[key]
       posterior = None
       if estimator:
         offset = i - slices[estimator].start
         posterior = beliefs[estimator].index(slice(offset, offset + 1)).to_actor_input()
-        inputs = self.inputs[estimator]
       reference = (
         self.wms[key]
         .representation.reference_window(
@@ -166,14 +155,7 @@ class NominalRuntime:
         )
         .index(row)
       )
-      if inputs.v8:
-        from supermimic.estimator_inputs import v8_actor_features
-
-        goal, condition = v8_actor_features(self.inputs[key], posterior, reference)
-      else:
-        goal, condition = local_actor_features(
-          inputs, truth.index(row), posterior, reference, self.context[row]
-        )
+      goal, condition = v8_actor_features(self.inputs[key], posterior, reference)
       expected = self.actors[key].forward_with_aux(
         build_actor_obs_td({"motion": goal}, history[row], task_uncertainty=condition)
       )[0]
@@ -235,30 +217,11 @@ class NominalRuntime:
         self.warmup_s += perf_counter() - started
       return BeliefState(mean, covariance_sqrt=factor), bad
 
+  @abstractmethod
   def actor_inputs(
     self, sensor, current, modes, filters, beliefs, live, noise_ids, frame
   ):
-    n = len(sensor)
-    times = self.cmd.time_steps[:n]
-    ref = motion_reference(self.motion, times, self.motion.last_frame(times))
-    y = torch.zeros_like(ref.y)
-    covariance = y.new_zeros(n, VECH_DIM)
-    if "GT-Oracle" in modes:
-      sl = modes["GT-Oracle"]
-      y[sl] = local_state(current.index(sl))
-    for key, sl in filters:
-      if not live[sl].any():
-        continue
-      y[sl] = local_state(beliefs[key].mean)
-      if key == "belief":
-        covariance[sl] = local_covariance_features(
-          beliefs[key].mean, beliefs[key].covariance_sqrt
-        )
-    error = y - ref.y
-    if "Prop.+KP" in modes:
-      error[modes["Prop.+KP"]] = 0
-    condition = torch.cat((y, error, self.context[:n], covariance, ref.next_joint), -1)
-    return sensor, ref.goal, condition
+    """Build one tracking frame, motion goal and actor condition per row."""
 
   @torch.inference_mode()
   def run(
@@ -294,7 +257,10 @@ class NominalRuntime:
     if posterior_output is not None:
       from supermimic.validation.posterior_v8 import RootHistory
 
-      root_history = {key: RootHistory(plans[sl], self.device) for key, sl in filters}
+      root_history = {
+        key: RootHistory(plans[sl], self.device, planar="xy_std" in self.manifest)
+        for key, sl in filters
+      }
     posterior_episodes = []
     audit_actions = []
     noise = noise_block(
@@ -304,18 +270,22 @@ class NominalRuntime:
       self.measurement,
       self.device,
     )
-    heading = applied_heading = None
-    if self.v8_tracking:
-      from supermimic.validation.tracking_v8 import HeadingObservations
+    heading = applied_heading = applied_xy = None
+    from supermimic.validation.tracking_v8 import HeadingObservations
 
-      heading = HeadingObservations(
-        unique, max(plans), self.manifest["heading_hz"], self.raw.step_dt, self.device
-      )
-      self.gt_noise = heading.gt_noise
-      if audit is not None:
-        applied_heading = torch.zeros(
-          max(plans), n, dtype=torch.bool, device=self.device
-        )
+    heading = HeadingObservations(
+      unique,
+      max(plans),
+      self.manifest["heading_hz"],
+      self.raw.step_dt,
+      self.device,
+      self.manifest.get("xy_std"),
+    )
+    self.gt_noise = heading.gt_noise
+    if audit is not None:
+      applied_heading = torch.zeros(max(plans), n, dtype=torch.bool, device=self.device)
+      if "xy_std" in self.manifest:
+        applied_xy = torch.zeros_like(applied_heading)
     std = self.measurement.standard_deviations(
       29, device=self.device, dtype=truth.position.dtype
     )
@@ -370,6 +340,9 @@ class NominalRuntime:
         pre_heading = result
         applied = torch.zeros_like(filter_bad) if key in root_history else None
         audit_flags = None if applied_heading is None else applied_heading[frame, sl]
+        xy_flags = None if applied_xy is None else applied_xy[frame, sl]
+        if xy_flags is None and applied is not None and "xy_std" in self.manifest:
+          xy_flags = torch.zeros_like(applied)
         if heading is not None and self.manifest["heading_hz"] > 0:
           result, filter_bad = heading.correct(
             self.filters[key],
@@ -381,6 +354,7 @@ class NominalRuntime:
             noise_ids[sl],
             self.manifest["heading_std"],
             applied if applied is not None else audit_flags,
+            xy_flags,
           )
         if applied is not None:
           assert heading is not None
@@ -394,6 +368,7 @@ class NominalRuntime:
             heading.valid[frame, noise_ids[sl]],
             self.manifest["heading_std"] * heading.noise[frame, noise_ids[sl]],
             applied,
+            xy_flags,
           )
         bad[sl] |= filter_bad
         if recorder is not None and key == "belief":
@@ -544,6 +519,8 @@ class NominalRuntime:
         extras = {}
         if applied_heading is not None:
           extras["heading_applied"] = applied_heading[:count, i].cpu().numpy()
+        if applied_xy is not None:
+          extras["xy_applied"] = applied_xy[:count, i].cpu().numpy()
         audit(
           rows[i],
           controls[i, :count],

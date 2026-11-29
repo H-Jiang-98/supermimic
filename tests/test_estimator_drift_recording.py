@@ -111,7 +111,7 @@ def test_all_groups_consume_one_record_and_failure_is_not_promoted_to_full_clip(
     assert kwargs["steps"] is None and kwargs["protocol"] == "full_clip"
     assert kwargs["reference_controller"] and not kwargs["posterior_diagnostics"]
     kwargs["record_path"].write_bytes(b"record")
-    return {"checkpoint_sha256": "B"}
+    return {"checkpoint_sha256": "mean"}
 
   def diagnose(checkpoint, recording, **kwargs):
     calls.append((checkpoint, recording, kwargs["mode"]))
@@ -130,11 +130,11 @@ def test_all_groups_consume_one_record_and_failure_is_not_promoted_to_full_clip(
   )
   monkeypatch.setattr(drift, "evaluate", evaluate)
   monkeypatch.setattr(drift, "diagnose", diagnose)
-  checkpoints = [tmp_path / f"{group}.pt" for group in "ABC"]
+  checkpoints = [tmp_path / f"{group}.pt" for group in ("gt", "mean", "belief")]
   output = tmp_path / "complete"
   report = drift.record_and_score(checkpoints[1], checkpoints, output)
   assert report["continuous_record_complete"]
-  assert set(report["groups"]) == set("ABC")
+  assert set(report["groups"]) == {"gt", "mean", "belief"}
   assert len(calls) == 6 and {call[1] for call in calls} == {output / "episodes.pt"}
   with pytest.raises(ValueError, match="new or empty"):
     drift.record_and_score(checkpoints[1], checkpoints, output)

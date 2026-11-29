@@ -1182,22 +1182,8 @@ def test_archived_step_report_checks_updates_and_profiles(tmp_path):
   write(tmp_path / "evaluation/validation.json", {"complete": True})
   report = build_report(tmp_path)
   assert "Missing manifest.json" in report["pending"]
-  assert "B: missing midpoint reference or verification receipt" in report["pending"]
-  assert report["version"] == "eit_pilot_report_v2" and report["status"] == "pending"
-  group = report["groups"]["B"]
-  assert group["collected_steps"] == 4 and group["updates"]["covariance"] == 2
-  assert group["phase_seconds"]["covariance_fit_seconds"] > 0
-  assert group["cuda_peak_allocated_bytes"] is None
-  saved = torch.load(checkpoint, weights_only=True)
-  torch.save({"group": "A", "collected_steps": 3}, tmp_path / "resume/B-reference.pt")
-  assert any(
-    "midpoint reference, checkpoint or verification receipt mismatched" in issue
-    for issue in build_report(tmp_path)["failures"]
-  )
-  (tmp_path / "resume/B-reference.pt").unlink()
-  saved["learner"]["mean"]["steps"] += 1
-  torch.save(saved, checkpoint)
-  assert build_report(tmp_path)["status"] == "failed"
+  assert report["status"] == "failed"
+  assert any("v8 or v9" in issue for issue in report["failures"])
 
 
 def test_step_validation_requires_the_raw_final_episodes_and_actor_updates(

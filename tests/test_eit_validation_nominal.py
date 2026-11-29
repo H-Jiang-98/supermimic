@@ -21,7 +21,7 @@ from supermimic.validation.nominal_report import (
   report,
   weighted_tail,
 )
-from supermimic.validation.nominal_runtime import NominalRuntime
+from supermimic.validation.tracking_v8 import TrackingV8Runtime
 from tests.test_estimator_belief_filter import DEVICES, on_device
 
 
@@ -80,7 +80,7 @@ def test_failure_endpoint_and_fractional_tail():
 def test_inference_filter_uses_correct_local_derivative_without_rollout_graph(device):
   estimator, prior, action, ctx = on_device(2, device)
   estimator.dynamics.requires_grad_(False).eval()
-  controller = object.__new__(NominalRuntime)
+  controller = object.__new__(TrackingV8Runtime)
   controller.filters = {"mean": estimator}
   controller.device = device
   controller.use_graph = device == "cuda"

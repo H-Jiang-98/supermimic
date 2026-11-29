@@ -136,7 +136,11 @@ def test_pre_reset_endpoints_and_surviving_actor(monkeypatch):
   # Inject a scalar transition whose value distinguishes the applied action,
   # current measurement and previous belief at every timestamp.
   estimator, prior, *_ = on_device(2, "cpu")
-  rt = object.__new__(runtime.NominalRuntime)
+  from supermimic.validation.tracking_v8 import TrackingV8Runtime
+
+  rt = object.__new__(TrackingV8Runtime)
+  rt.routes = {MODE: ("belief", "belief")}
+  rt.manifest = {"heading_hz": 0}
   rt.cfg = SimpleNamespace(num_envs=2, evaluation_seed=0)
   rt.device = "cpu"
   rt.motions = {c: dict(sha256=c, steps=3) for c in ("a", "b")}
@@ -180,13 +184,12 @@ def test_pre_reset_endpoints_and_surviving_actor(monkeypatch):
     runtime, "noise_block", lambda cfg, unique, n, *_: torch.zeros(n, 2, 64)
   )
   monkeypatch.setattr(runtime, "paired_prior", lambda *args: prior.index(slice(0, 1)))
-  monkeypatch.setattr(
-    runtime,
-    "motion_reference",
-    lambda *args: SimpleNamespace(
-      y=torch.zeros(2, 68), next_joint=torch.zeros(2, 29), goal=torch.zeros(2, 1)
-    ),
-  )
+
+  def actor_inputs(sensor, current, modes, filters, beliefs, live, noise_ids, frame):
+    height = beliefs["belief"].mean.position[:, 2:3]
+    return sensor, sensor[:, :1], height.expand(-1, 4)
+
+  rt.actor_inputs = actor_inputs
   monkeypatch.setattr(runtime, "frame_scores", lambda *args: torch.ones(2, 7))
 
   def update(key, belief, action, context, sensor, std):
@@ -207,7 +210,7 @@ def test_pre_reset_endpoints_and_surviving_actor(monkeypatch):
   }
   controls = {}
 
-  def audit(s, a, noise):
+  def audit(s, a, noise, **extras):
     controls[s.clip] = a[:, 0].tolist()
 
   tracks = {}
@@ -386,7 +389,7 @@ def test_missing_posterior_replays_original_whole_batch(tmp_path, monkeypatch):
     def close(self):
       pass
 
-  monkeypatch.setattr(runtime, "NominalRuntime", Runtime)
+  monkeypatch.setattr("supermimic.validation.tracking_v8.TrackingV8Runtime", Runtime)
   args = SimpleNamespace(
     layout="mixed", record_belief_posterior=True, audit_controls=False, no_compile=True
   )

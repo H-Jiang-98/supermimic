@@ -29,7 +29,7 @@ def test_hand_computed_clip_and_episode_weighting():
 
 def candidate(frames):
   return dict(
-    group="B",
+    group="mean",
     training_seed=2,
     collected_frames=frames,
     actor_steps=int(frames > 0),
@@ -125,7 +125,7 @@ def spec(tmp_path):
   return dict(
     design="seen",
     device="cpu",
-    runs=[dict(directory="run", group="B", training_seed=2, frames=[10, 20])],
+    runs=[dict(directory="run", group="mean", training_seed=2, frames=[10, 20])],
     training=[motion],
     validation=[dict(motion, seed=12, num_envs=2)],
     test=[dict(motion, seed=13, num_envs=2)],
@@ -285,7 +285,7 @@ def test_admission_reads_checkpoint_and_pairs_initialization_by_seed(tmp_path):
 
   train = [{"sha256": "raw"}]
   runs = []
-  for group in ("A", "B"):
+  for group in ("gt", "mean"):
     directory = tmp_path / group
     directory.mkdir()
     runs.append(
@@ -309,9 +309,13 @@ def test_admission_reads_checkpoint_and_pairs_initialization_by_seed(tmp_path):
       training_seed=2,
       training_motion_files=train,
       motion_digest="loaded",
-      initialization_digest=("a" if group == "A" else "b") * 64,
+      initialization_digest=("a" if group == "gt" else "b") * 64,
       runner_config={
-        "estimator_inputs": {"group": group, "measurement_noise": {}},
+        "estimator_inputs": {
+          "policy_version": "v9",
+          "group": group,
+          "measurement_noise": {},
+        },
         "initial_prior": {},
         "buffer_size": 8,
       },
@@ -337,7 +341,7 @@ def test_admission_reads_checkpoint_and_pairs_initialization_by_seed(tmp_path):
     path = directory / "training.pt"
     torch.save(state, path)
   items = batch.candidates({"runs": runs, "training": train})
-  assert [i["group"] for i in items] == ["A", "B"]
+  assert [i["group"] for i in items] == ["gt", "mean"]
   assert all("initialization fingerprints differ" in i["error"] for i in items)
   record = batch.candidates({"runs": runs[:1], "training": train})[0]
   assert "error" not in record and record["actor_steps"] == 1

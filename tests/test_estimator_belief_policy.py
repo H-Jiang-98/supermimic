@@ -314,24 +314,14 @@ def test_invalid_noise_rejected_before_any_optimizer_change():
     assert torch.equal(value, learner.actor.state_dict()[name])
 
 
-def real_setup(group="C"):
+def real_setup(group="belief"):
   from supermimic.critic_inputs import BeliefCritic
-  from supermimic.models import MultiEncoderAE
   from tests.test_estimator_belief_integration import setup_env
 
   env, _, _ = setup_env(group)
-  actor = MultiEncoderAE(
-    93,
-    29,
-    env.task_specs,
-    {"motion": 1.0},
-    8,
-    (16, 8),
-    0.0,
-    5,
-    uncertainty_dim=450 if group == "C" else 0,
-    film_hidden_dims=(12, 8),
-  )
+  from tests.test_estimator_world_model_env import tracking_actor
+
+  actor = tracking_actor(env)
   critic = BeliefCritic(group, 1, hidden_dims=(16, 8))
   learner = BeliefActorCriticPolicyLearner(
     actor,
@@ -344,7 +334,7 @@ def real_setup(group="C"):
   return learner
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_real_belief_policy_two_updates_freeze_model_and_normalizers(group):
   learner = real_setup(group)
   before_model = deepcopy(learner.wm_env.dynamics.state_dict())

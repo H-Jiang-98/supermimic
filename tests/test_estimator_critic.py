@@ -27,32 +27,32 @@ def inputs(dtype=torch.float64, device="cpu"):
   mean = boxplus(truth, rand(3, 70) * 0.1)
   factor = rand(3, 70, 70) * 0.005 + torch.eye(70, dtype=dtype, device=device) * 0.1
   belief = BeliefState(mean, factor @ factor.mT)
-  return truth, rand(3, 700), rand(3, 5, 93), rand(3, 4), belief
+  return truth, rand(3, 733), rand(3, 5, 102), rand(3, 4), belief
 
 
 def test_groups_use_rpv_belief_and_a_never_reads_it():
   args = inputs(dtype=torch.float32)
-  a = build_critic_features(*args, group="A")
-  torch.testing.assert_close(a, build_critic_features(*args[:-1], group="A"))
-  torch.testing.assert_close(a, build_critic_features(*args[:-1], object(), group="A"))
-  b = build_critic_features(*args, group="B")
-  c = build_critic_features(*args, group="C")
-  assert a.shape == (3, 1237)
-  assert b.shape == c.shape == (3, 1294)
-  torch.testing.assert_close(a, b[:, :1237], atol=0, rtol=0)
+  a = build_critic_features(*args, group="gt")
+  torch.testing.assert_close(a, build_critic_features(*args[:-1], group="gt"))
+  torch.testing.assert_close(a, build_critic_features(*args[:-1], object(), group="gt"))
+  b = build_critic_features(*args, group="mean")
+  c = build_critic_features(*args, group="belief")
+  assert a.shape == (3, 1266)
+  assert b.shape == c.shape == (3, 1320)
+  torch.testing.assert_close(a, b[:, :1266], atol=0, rtol=0)
   torch.testing.assert_close(b, c, atol=0, rtol=0)
   with pytest.raises(ValueError, match="complete BeliefState"):
-    build_critic_features(*args[:-1], group="B")
+    build_critic_features(*args[:-1], group="mean")
   changed = deepcopy(args[-1])
   changed.mean.position[:, 1] += 0.3
   changed.covariance_sqrt[:, 7, 1] += 0.0001
-  torch.testing.assert_close(build_critic_features(*args[:-1], changed, group="A"), a)
-  different = build_critic_features(*args[:-1], changed, group="B")
-  assert (different[:, 1237:1249] != b[:, 1237:1249]).any()
-  assert (different[:, 1249:] != b[:, 1249:]).any()
+  torch.testing.assert_close(build_critic_features(*args[:-1], changed, group="gt"), a)
+  different = build_critic_features(*args[:-1], changed, group="mean")
+  assert (different[:, 1266:1275] != b[:, 1266:1275]).any()
+  assert (different[:, 1275:] != b[:, 1275:]).any()
 
 
-@pytest.mark.parametrize("group", ["B", "C"])
+@pytest.mark.parametrize("group", ["mean", "belief"])
 @pytest.mark.parametrize("component", ["mean", "covariance", "cross_covariance"])
 def test_rpv_critic_ignores_other_belief_coordinates(group, component):
   args = inputs(dtype=torch.float32)
@@ -82,23 +82,17 @@ def test_rpv_mean_encoding_recovers_rotation_position_and_velocity_with_scales()
   truth, goal, history, ctx, belief = inputs()
   cfg = CriticInputConfig(mean_scales=(2.0, 3.0))
   features = build_critic_features(truth, goal, history, ctx, belief, config=cfg)
-  mean = features[:, 1237:1249]
-  columns = mean[:, :6].reshape(3, 3, 2)
-  relative_rotation = torch.cat(
-    (columns, torch.linalg.cross(columns[..., 0], columns[..., 1]).unsqueeze(-1)),
-    dim=-1,
+  mean = features[:, 1266:1275]
+  from supermimic.local_control import root_tracking_error
+
+  expected = root_tracking_error(
+    truth, belief.mean.rotation, belief.mean.position, belief.mean.world_velocity
   )
-  torch.testing.assert_close(truth.rotation @ relative_rotation, belief.mean.rotation)
-  position = truth.position + (
-    truth.rotation @ (mean[:, 6:9] * 2).unsqueeze(-1)
-  ).squeeze(-1)
-  velocity = truth.world_velocity + (
-    truth.rotation @ (mean[:, 9:12] * 3).unsqueeze(-1)
-  ).squeeze(-1)
-  torch.testing.assert_close(position, belief.mean.position)
-  torch.testing.assert_close(velocity, belief.mean.world_velocity)
   torch.testing.assert_close(
-    features[:, 1249:], encode_rpv_covariance(belief.covariance[:, :9, :9], cfg)
+    mean, expected / mean.new_tensor([1.0] * 3 + [2.0] * 3 + [3.0] * 3)
+  )
+  torch.testing.assert_close(
+    features[:, 1275:], encode_rpv_covariance(belief.covariance[:, :9, :9], cfg)
   )
 
 
@@ -114,7 +108,7 @@ def test_horizontal_transform_preserves_all_features_and_near_pi_is_finite():
       position=(rotation @ state.position.unsqueeze(-1)).squeeze(-1) + translation,
     )
 
-  for group in ("A", "B", "C"):
+  for group in ("gt", "mean", "belief"):
     expected = build_critic_features(truth, goal, history, ctx, belief, group=group)
     actual = build_critic_features(
       transform(truth),
@@ -177,7 +171,7 @@ def test_zero_covariance_encoding_has_finite_values_and_gradients(dtype):
   assert torch.isfinite(gradient).all()
 
 
-@pytest.mark.parametrize("group", ["B", "C"])
+@pytest.mark.parametrize("group", ["mean", "belief"])
 @pytest.mark.parametrize("component", ["mean", "covariance"])
 @pytest.mark.parametrize(
   "device",
@@ -227,7 +221,7 @@ def test_critic_frozen_parameters_preserve_mean_and_covariance_directional_deriv
   assert all(p.grad is None for p in critic.parameters())
 
 
-@pytest.mark.parametrize("group", ["B", "C"])
+@pytest.mark.parametrize("group", ["mean", "belief"])
 def test_rpv_projection_has_no_direct_gradient_to_other_belief_coordinates(group):
   args = inputs()
   belief = args[-1]
@@ -236,7 +230,7 @@ def test_rpv_projection_has_no_direct_gradient_to_other_belief_coordinates(group
   posterior = BeliefState(boxplus(belief.mean, tangent), covariance)
   features = build_critic_features(*args[:-1], posterior, group=group)
   mean_grad, covariance_grad = torch.autograd.grad(
-    features[:, 1237:].square().sum(), (tangent, covariance)
+    features[:, 1266:].square().sum(), (tangent, covariance)
   )
   assert torch.isfinite(mean_grad).all() and torch.isfinite(covariance_grad).all()
   assert torch.count_nonzero(mean_grad[:, :9]) > 0
@@ -247,12 +241,12 @@ def test_rpv_projection_has_no_direct_gradient_to_other_belief_coordinates(group
 
 
 def test_normalization_uses_only_newest_history_and_is_atomic():
-  critic = BeliefCritic("B", 4, (16, 8))
+  critic = BeliefCritic("mean", 4, (16, 8))
   features = build_critic_features(*inputs(dtype=torch.float32))
   critic.update_normalization(features)
   assert critic.history_normalizer.count == 3
   torch.testing.assert_close(
-    critic.history_normalizer.mean, features[:, 1140:1233].mean(0)
+    critic.history_normalizer.mean, features[:, 1173:1266].mean(0)
   )
   state = deepcopy(critic.state_dict())
   critic.train()
@@ -279,13 +273,13 @@ def test_normalization_uses_only_newest_history_and_is_atomic():
   ],
 )
 def test_invalid_checkpoint_does_not_partially_modify_critic(fault):
-  source = BeliefCritic("B", 4, (16, 8))
+  source = BeliefCritic("mean", 4, (16, 8))
   source.update_normalization(build_critic_features(*inputs(dtype=torch.float32)))
-  destination = BeliefCritic("B", 4, (16, 8))
+  destination = BeliefCritic("mean", 4, (16, 8))
   before = deepcopy(destination.state_dict())
   checkpoint = source.checkpoint()
   if fault == "contract":
-    checkpoint["contract"]["config"]["group"] = "C"
+    checkpoint["contract"]["config"]["group"] = "belief"
   elif fault == "missing":
     checkpoint["state_dict"].pop("mlp.4.weight")
   elif fault == "shape":
@@ -305,7 +299,7 @@ def test_invalid_checkpoint_does_not_partially_modify_critic(fault):
     torch.testing.assert_close(destination.state_dict()[key], value, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_all_groups_reject_unknown_contract_before_loading_matching_weights(group):
   critic = BeliefCritic(group, 4, (16, 8))
   checkpoint = critic.checkpoint()

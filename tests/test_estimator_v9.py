@@ -1,0 +1,109 @@
+"""Joint planar localization in the right-local filter and in collected replay."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from supermimic.belief import BeliefState
+from supermimic.learners.covariance_windows import _heading_rows, posterior_nll
+from supermimic.utils.lie_state import LieState, boxplus, reset_jacobian, so3_exp
+from supermimic.validation.metrics import posterior_values
+from tests.test_estimator_belief_filter import _fixture
+from tests.test_estimator_v8 import v8_training
+
+
+@pytest.mark.parametrize("azimuth", [1.57079632679, 3.13])
+def test_joint_correction_matches_numerical_jacobian_and_dense_filter(azimuth):
+  estimator, prior, _, _ = _fixture(batch=1, dtype=torch.float64)
+  rotation = so3_exp(torch.tensor([[0.0, 0.0, azimuth]], dtype=torch.float64))
+  mean = replace(prior.mean, rotation=rotation)
+  prior = BeliefState(mean, covariance_sqrt=prior.covariance_sqrt)
+
+  def observe(delta):
+    state = boxplus(mean, delta)
+    return torch.cat(
+      (state.position[:, :2], estimator.heading_observation(state)[:, None]), -1
+    )
+
+  perturbations = torch.eye(70, dtype=torch.float64) * 1e-6
+  h = ((observe(perturbations) - observe(-perturbations)) / 2e-6).T
+  std = rotation.new_tensor([0.05, 0.05, 0.03])
+  innovation = rotation.new_tensor([0.1, -0.2, 0.03])
+  cov = prior.covariance[0]
+  gain = torch.linalg.solve(h @ cov @ h.T + std.square().diag(), h @ cov).T
+  delta = (gain @ innovation)[None]
+  reset = reset_jacobian(delta)
+  expected = reset @ (cov - gain @ h @ cov) @ reset.mT
+  valid = torch.tensor([True])
+  yaw = estimator.heading_observation(mean) + innovation[2]
+  result, pos_used, yaw_used = estimator.correct_planar_kernel(
+    prior,
+    mean.position[:, :2] + innovation[:2],
+    yaw.sin().atan2(yaw.cos()),
+    valid,
+    valid,
+    std,
+  )
+  assert pos_used.all() and yaw_used.all()
+  torch.testing.assert_close(result.mean.to_full(), boxplus(mean, delta).to_full())
+  torch.testing.assert_close(result.covariance, expected)
+
+
+def test_invalid_components_and_missing_rows():
+  estimator, prior, _, _ = _fixture(batch=3, dtype=torch.float64)
+  rotation = prior.mean.rotation.clone()
+  rotation[0] = rotation.new_tensor([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+  prior = BeliefState(
+    replace(prior.mean, rotation=rotation), covariance_sqrt=prior.covariance_sqrt
+  )
+  xy = prior.mean.position[:, :2] + 0.3
+  xy[1] = float("nan")
+  scheduled = torch.tensor([True, True, False])
+  yaw = rotation.new_tensor([0.3, 0.1, 0.4])
+  result, xy_used, yaw_used = estimator.correct_planar_kernel(
+    prior, xy, yaw, scheduled, scheduled, rotation.new_full((3,), 0.05)
+  )
+  assert xy_used.tolist() == [True, False, False]
+  assert yaw_used.tolist() == [False, True, False]
+  assert (result.mean.position[0, :2] - xy[0]).norm() < (
+    prior.mean.position[0, :2] - xy[0]
+  ).norm()
+  heading = estimator.correct_heading(prior.index([1]), yaw[1:2], 0.05)
+  torch.testing.assert_close(result.mean.to_full()[1], heading.mean.to_full()[0])
+  torch.testing.assert_close(result.covariance[1], heading.covariance[0])
+  assert torch.equal(result.mean.to_full()[2], prior.mean.to_full()[2])
+  assert torch.equal(result.covariance_sqrt[2], prior.covariance_sqrt[2])
+
+
+def test_replayed_successor_matches_online_posterior():
+  loop = v8_training(buffer_size=8, version="v9")
+  runner = loop.runner
+  runner.cfg.heading_rate_hz = (50.0, 50.0)
+  # Keep model normalization fixed throughout this online/replay parity check.
+  loop.refresh_collection()
+  for _ in range(5):
+    runner.step()
+  replay = runner.replay_buffer
+  starts = replay.covariance_window_starts([1], 1)
+  frames, anchor = replay.covariance_windows(starts, 1)
+  valid = replay.window_heading_mask(starts, 1)
+  assert valid.all()
+  # Scores use the online successor posterior, independently of the replay kernel.
+  _, successor = replay.covariance_windows(starts + starts.new_tensor([0, 1]), 0)
+  truth = LieState.from_full(frames["state"][:, 1])
+  expected = posterior_values(successor, truth)[:, 3].mean()
+  estimator = runner.posterior_provider.estimator
+  frames["xy"][:, 0] = 10000.0
+  frames["heading"][:, 0] = 3.0
+  score, skipped = posterior_nll(
+    estimator,
+    frames,
+    anchor,
+    _heading_rows(valid, len(starts)),
+    0,
+    estimator.measurement_config.standard_deviations(29, dtype=frames["xy"].dtype),
+    frames["xy"].new_tensor(runner.cfg.external_std),
+  )
+  assert skipped == 0
+  torch.testing.assert_close(score, expected, atol=2e-5, rtol=2e-5)

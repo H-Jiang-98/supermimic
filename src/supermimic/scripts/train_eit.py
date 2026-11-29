@@ -15,8 +15,8 @@ from mjlab.tasks.registry import load_env_cfg
 
 import supermimic.tasks  # noqa: F401
 from supermimic.belief import GaussianStatePrior
-from supermimic.critic_inputs import CRITIC_INPUT_VERSION, V8_CRITIC_INPUT_VERSION
-from supermimic.eit_methods import BASELINES, LOCAL_METHODS
+from supermimic.critic_inputs import CRITIC_INPUT_VERSION
+from supermimic.eit_methods import METHODS, POLICY_VERSIONS
 from supermimic.estimator import FilterConfig
 from supermimic.estimator_inputs import EITInputConfig
 from supermimic.learners.belief_policy_learner import BeliefPolicyLearnerCfg
@@ -30,8 +30,7 @@ from supermimic.runners.eit_training import (
 )
 from supermimic.runners.run_config import (
   EIT_INITIALIZATION_VERSION,
-  EIT_V8_INITIALIZATION_VERSION,
-  LEGACY_INITIALIZATION_VERSION,
+  INITIALIZATION_VERSIONS,
   load_runner_cfg,
 )
 from supermimic.runners.supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg
@@ -112,20 +111,21 @@ def main():
     "--initialization",
     type=Path,
     help=(
-      "Shared four-method initial weights (default: output parent/"
+      "Shared tracking policy initial weights (default: output parent/"
       f"{EIT_INITIALIZATION_VERSION}_{CRITIC_INPUT_VERSION}_"
       "noise<fingerprint>_seed<seed>.pt)"
     ),
   )
-  parser.add_argument("--group", choices=LOCAL_METHODS)
-  parser.add_argument("--policy-version", choices=("v7", "v8"), default="v7")
+  parser.add_argument("--group", choices=METHODS)
+  parser.add_argument("--policy-version", choices=POLICY_VERSIONS)
   parser.add_argument("--gt-rotation-std", type=float, default=0.03)
   parser.add_argument("--gt-position-std", type=float, default=0.03)
   parser.add_argument("--gt-velocity-std", type=float, default=0.20)
-  parser.add_argument("--heading-dropout-probability", type=float, default=0.25)
-  parser.add_argument("--heading-min-hz", type=float, default=0.5)
-  parser.add_argument("--heading-max-hz", type=float, default=5.0)
-  parser.add_argument("--heading-std", type=float, default=0.05)
+  parser.add_argument("--heading-dropout-probability", type=float)
+  parser.add_argument("--heading-min-hz", type=float)
+  parser.add_argument("--heading-max-hz", type=float)
+  parser.add_argument("--xy-std", type=float)
+  parser.add_argument("--heading-std", type=float)
   parser.add_argument("--residual-actor", action="store_true")
   parser.add_argument("--stepwise-motion-encoder", action="store_true")
   for name, std in zip(GaussianStatePrior.names, GaussianStatePrior().std, strict=True):
@@ -340,8 +340,20 @@ def main():
     saved = torch.load(args.resume, map_location=args.device, weights_only=True)
     EITTraining._check_checkpoint_version(saved)
     runner_cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
+    assert runner_cfg.estimator_inputs is not None
     if args.group is not None and args.group != runner_cfg.estimator_inputs.group:
       parser.error("--group differs from the resume checkpoint method")
+    for name, saved_value in (
+      ("policy_version", runner_cfg.estimator_inputs.policy_version),
+      ("xy_std", runner_cfg.xy_std),
+      ("heading_std", runner_cfg.heading_std),
+      ("heading_dropout_probability", runner_cfg.heading_dropout_probability),
+      ("heading_min_hz", runner_cfg.heading_rate_hz[0]),
+      ("heading_max_hz", runner_cfg.heading_rate_hz[1]),
+    ):
+      requested = getattr(args, name)
+      if requested is not None and requested != saved_value:
+        parser.error(f"--{name.replace('_', '-')} differs from the resume checkpoint")
     loop_cfg = EITTrainingCfg(**saved_loop_config(saved))
     policy_cfg = BeliefPolicyLearnerCfg(**saved["policy_config"])
     num_envs = saved["num_envs"]
@@ -349,6 +361,7 @@ def main():
       env_cfg.seed = saved["training_seed"]
     del saved
   else:
+    defaults = SuperMimicRunnerCfg()
     args.group = args.group or "mean"
     mean, cov = model_fit_configs(args)
     runner_cfg = SuperMimicRunnerCfg.for_estimator_inputs(
@@ -356,13 +369,25 @@ def main():
       estimator_inputs=EITInputConfig(
         group=args.group,
         residual_actor=args.residual_actor,
-        policy_version=args.policy_version,
+        policy_version=args.policy_version or "v9",
         gt_pose_std=(args.gt_rotation_std, args.gt_position_std),
         gt_velocity_std=args.gt_velocity_std,
       ),
-      heading_dropout_probability=args.heading_dropout_probability,
-      heading_rate_hz=(args.heading_min_hz, args.heading_max_hz),
-      heading_std=args.heading_std,
+      heading_dropout_probability=defaults.heading_dropout_probability
+      if args.heading_dropout_probability is None
+      else args.heading_dropout_probability,
+      heading_rate_hz=(
+        defaults.heading_rate_hz[0]
+        if args.heading_min_hz is None
+        else args.heading_min_hz,
+        defaults.heading_rate_hz[1]
+        if args.heading_max_hz is None
+        else args.heading_max_hz,
+      ),
+      heading_std=defaults.heading_std
+      if args.heading_std is None
+      else args.heading_std,
+      xy_std=defaults.xy_std if args.xy_std is None else args.xy_std,
       initial_prior=GaussianStatePrior(
         tuple(getattr(args, "prior_" + name) for name in GaussianStatePrior.names)
       ),
@@ -413,14 +438,10 @@ def main():
     )
     num_envs = args.num_envs
   assert runner_cfg.estimator_inputs is not None
-  initialization_version = (
-    EIT_V8_INITIALIZATION_VERSION
-    if runner_cfg.estimator_inputs.v8
-    else EIT_INITIALIZATION_VERSION
-  )
-  critic_version = (
-    V8_CRITIC_INPUT_VERSION if runner_cfg.estimator_inputs.v8 else CRITIC_INPUT_VERSION
-  )
+  initialization_version = INITIALIZATION_VERSIONS[
+    runner_cfg.estimator_inputs.policy_version
+  ]
+  critic_version = CRITIC_INPUT_VERSION
   if initialization is None and args.resume is None:
     assert runner_cfg.estimator_inputs is not None
     noise_fingerprint = initialization_fingerprint(
@@ -472,22 +493,13 @@ def main():
       training.before_checkpoint_commit = capture_live_reference
     if not args.resume:
       assert initialization is not None
-      expected = {}
+      expected_digest = None
       if args.prepare_initialization or (
         args.initialization is None and not initialization.exists()
       ):
         initial = training.initialization_bundle()
         if args.prepare_initialization:
-          expected[initialization_version] = _preparation_fingerprint(initial)
-          if not runner_cfg.estimator_inputs.v8 and args.group not in BASELINES:
-            # A two-method launcher may be reusing its previously published seed.
-            legacy = dict(initial, version=LEGACY_INITIALIZATION_VERSION)
-            for key in ("actors", "critics"):
-              legacy[key] = {
-                method: initial[key][method] for method in ("mean", "belief")
-              }
-            expected[LEGACY_INITIALIZATION_VERSION] = _preparation_fingerprint(legacy)
-            del legacy
+          expected_digest = _preparation_fingerprint(initial)
         if not initialization.exists():
           initialization.parent.mkdir(parents=True, exist_ok=True)
           with NamedTemporaryFile(
@@ -508,7 +520,6 @@ def main():
         raise ValueError(f"Initialization path is not a file: {initialization}")
       training.load_initialization(initial)
       if args.prepare_initialization:
-        expected_digest = expected.get(initial["version"])
         if _preparation_fingerprint(initial) != expected_digest:
           raise ValueError(
             "Existing initialization differs from the requested seed or configuration"

@@ -19,6 +19,7 @@ import torch
 from filelock import FileLock
 
 from supermimic.belief import GaussianStatePrior
+from supermimic.eit_methods import METHODS
 from supermimic.estimator_inputs import GaussianMeasurementConfig
 from supermimic.motion_loader import MotionLoader, motion_content_digest
 from supermimic.runners.eit_inference import load_hashed_checkpoint
@@ -136,7 +137,7 @@ def freeze(spec, base):
       not frames
       or any(type(n) is not int or n < 0 for n in frames)
       or len(set(frames)) != len(frames)
-      or run["group"] not in ("A", "B", "C")
+      or run["group"] not in METHODS
       or type(run["training_seed"]) is not int
     ):
       raise ValueError("Invalid run group, training seed or candidate frame counts")
@@ -214,10 +215,8 @@ def freeze(spec, base):
   return {**manifest, "manifest_digest": digest(manifest)}
 
 
-def admit(state, run, index, training, *, archived_pilot=False):
-  validate_eit_checkpoint_contract(
-    state, stage="policy", for_inference=True, archived_pilot=archived_pilot
-  )
+def admit(state, run, index, training):
+  validate_eit_checkpoint_contract(state, stage="policy")
   counters = {
     "mean_steps": state["learner"]["mean"]["steps"],
     "cov_steps": state["learner"]["cov"]["steps"],
@@ -288,7 +287,7 @@ def admit(state, run, index, training, *, archived_pilot=False):
   )
 
 
-def candidates(manifest, *, archived_pilot=False):
+def candidates(manifest):
   output = []
   init_by_seed = defaultdict(set)
   for run in manifest["runs"]:
@@ -306,9 +305,7 @@ def candidates(manifest, *, archived_pilot=False):
           raise ValueError(
             "Requested frame count is unavailable in this checkpoint; specify an explicit checkpoints path"
           )
-        meta = admit(
-          state, run, None, manifest["training"], archived_pilot=archived_pilot
-        )
+        meta = admit(state, run, None, manifest["training"])
         record.update(meta, path=str(path), sha256=identity)
         init_by_seed[run["training_seed"]].add(meta["initialization_digest"])
         del state

@@ -99,7 +99,7 @@ def prepare_rollout(
       or not torch.isfinite(noise).all()
     ):
       raise ValueError(f"Invalid rollout {name} noise")
-  if env.estimator_input_config.v8 and env.estimator_input_config.group == "gt":
+  if env.estimator_input_config.group == "gt":
     if (
       gt_noise is None
       or gt_noise.shape != (horizon, len(start), 9)
@@ -133,7 +133,6 @@ def prepare_rollout(
   body = env._aligned_reference_bodies(env.motion.body_state(frames), alignment)
   validate_reference_batch(windows, batch_size=frames.numel(), like=rep, bodies=body)
   config = env.estimator_input_config
-  local = config.local_control
   critic_config = env._eit_critic_config()
   if critic_config.group != config.group:
     raise ValueError("Critic group and input configuration disagree")
@@ -153,10 +152,10 @@ def prepare_rollout(
     covariance_encoding_constants(
       rep, config.covariance_scales, config.covariance_std_floor
     )
-    if config.uses_uncertainty and (not local or config.v8)
+    if config.uses_uncertainty
     else None,
     critic_feature_constants(rep, critic_config)
-    if critic_config.group != "A" and (not local or config.v8)
+    if critic_config.group != "gt"
     else None,
     critic_config.group,
     gt_noise,
@@ -173,18 +172,13 @@ def rows_invalid(*values):
 
 def observe(env, prepared, state, step):
   full = LieState.from_rep(state.aux, state.rep)
-  truth = (
-    full
-    if env.estimator_input_config.local_control
-    else env.representation.true_rpv(state.aux, state.rep)
-  )
+  truth = full
   actor, uncertainty, goal, invalid = build_actor_critic_goals_kernel(
     env.estimator_input_config,
     truth,
     state.belief.to_actor_input() if state.belief is not None else None,
     prepared.reference_at(step),
     prepared.actor_encoding,
-    prepared.context,
   )
   critic = build_critic_features_kernel(
     full,
@@ -194,8 +188,6 @@ def observe(env, prepared, state, step):
     state.belief,
     group=prepared.critic_group,
     constants=prepared.critic_encoding,
-    actor_condition=uncertainty,
-    policy_version=env.estimator_input_config.policy_version,
   )
   obs = build_actor_obs_td(
     {"motion": actor}, state.history, critic=critic, task_uncertainty=uncertainty
@@ -252,15 +244,14 @@ def imagine_step(
     )
     belief = BeliefState(mean, covariance_sqrt=lower)
     invalid = invalid | filter_invalid
-  if env.estimator_input_config.v8:
-    sensor = v8_tracking_frame(
-      sensor,
-      LieState.from_rep(aux, rep),
-      belief.to_actor_input() if belief is not None else None,
-      prepared.reference_at(step + 1),
-      env.estimator_input_config,
-      prepared.gt_noise[step] if prepared.gt_noise is not None else None,
-    )
+  sensor = v8_tracking_frame(
+    sensor,
+    LieState.from_rep(aux, rep),
+    belief.to_actor_input() if belief is not None else None,
+    prepared.reference_at(step + 1),
+    env.estimator_input_config,
+    prepared.gt_noise[step] if prepared.gt_noise is not None else None,
+  )
   history = torch.cat((state.history[:, 1:], sensor.unsqueeze(1)), dim=1)
   next_state = ImaginedState(
     belief,

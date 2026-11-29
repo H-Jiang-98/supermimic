@@ -138,7 +138,6 @@ def test_fit_rng_isolation_and_restore(monkeypatch):
 
 
 def test_restore_installs_return_distribution_before_first_new_reset(monkeypatch):
-  from types import SimpleNamespace
 
   from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
   from tests.test_estimator_eit_training import advance
@@ -146,7 +145,7 @@ def test_restore_installs_return_distribution_before_first_new_reset(monkeypatch
   source, target = training(), training(81)
   for loop in (source, target):
     loop.runner._sampler = ReturnSampler(ReturnSamplerCfg(horizon=2), 4, 40, 2, 1.0)
-    loop.runner.motion_cmd = SimpleNamespace(set_sampling_distribution=Mock())
+    loop.runner.motion_cmd.set_sampling_distribution = Mock()
   advance(source)
   sampler = source.runner._sampler
   for _ in range(3):

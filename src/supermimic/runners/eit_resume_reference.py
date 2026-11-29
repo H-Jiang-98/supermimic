@@ -352,7 +352,7 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       fixed_model_inputs, parameter.device, stream_covariance=cfg.lambda_nll is not None
     )
     model_logs = _model_update(
-      learner, windows, pairs, anchor, cfg, env, training.runner.cfg.heading_std
+      learner, windows, pairs, anchor, cfg, env, training.runner.cfg.external_std
     )
     model_expected = _cpu(
       {
@@ -464,7 +464,7 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
       anchor,
       training.cfg,
       training.runner.wm_env,
-      training.runner.cfg.heading_std,
+      training.runner.cfg.external_std,
     )
     equal_tree(
       reference["expected_model"],

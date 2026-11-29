@@ -52,11 +52,12 @@ def test_packet_correction_updates_only_receiving_live_rows():
   assert not torch.equal(result.covariance_sqrt[0], prior.covariance_sqrt[0])
 
 
-def test_frequency_report_reuses_gt_and_requires_complete_study(tmp_path):
+@pytest.mark.parametrize("rates", [FREQUENCIES, (7.5,), (0,), (1.25, 4.5)])
+def test_frequency_report_reuses_gt_and_requires_complete_study(tmp_path, rates):
   import csv
 
   base = dict(
-    frequencies=FREQUENCIES,
+    frequencies=rates,
     routes=ROUTES,
     pilot=False,
     seeds=[1, 2],
@@ -66,9 +67,9 @@ def test_frequency_report_reuses_gt_and_requires_complete_study(tmp_path):
   )
   base["identity"] = digest(base)
   atomic_json(tmp_path / "manifest.json", base)
-  for hz in FREQUENCIES:
+  for hz in rates:
     manifest = frequency_manifest(base, hz)
-    assert ("GT" in manifest["routes"]) == (hz == 0)
+    assert ("GT" in manifest["routes"]) == (hz == rates[0])
     dest = tmp_path / f"{hz:g}Hz"
     atomic_json(dest / "manifest.json", manifest)
     for group in scenario_groups(manifest):
@@ -84,9 +85,11 @@ def test_frequency_report_reuses_gt_and_requires_complete_study(tmp_path):
   frequency_report(tmp_path)
   with (tmp_path / "tracking.csv").open() as f:
     rows = list(csv.DictReader(f))
-  assert len(rows) == 16
-  assert all(r["trajectory_source_hz"] == "0" for r in rows if r["mode"] == "GT")
-  assert len((tmp_path / "episodes.csv").read_text().splitlines()) == 27
+  assert len(rows) == 4 * len(rates)
+  assert all(
+    float(r["trajectory_source_hz"]) == rates[0] for r in rows if r["mode"] == "GT"
+  )
+  assert len((tmp_path / "episodes.csv").read_text().splitlines()) == 3 + 6 * len(rates)
   s.path(dest).unlink()
   with pytest.raises(ValueError, match="Incomplete study"):
     frequency_report(tmp_path)
@@ -177,10 +180,12 @@ def test_cli_default_and_opt_in_noise_scans(
 
   motion = tmp_path / "motion.npz"
   np.savez(motion, joint_pos=np.zeros((40, 29)))
-  monkeypatch.setattr(
-    cli,
-    "read_settings",
-    lambda *a, **kw: ({}, [motion], [2718], tmp_path, {"device": "cpu", "num_envs": 8}),
+  config = tmp_path / "study.toml"
+  config.write_text(
+    '[checkpoints]\ngt="gt.pt"\nmean="mean.pt"\nbelief="belief.pt"\n'
+    '[execution]\ndevice="cpu"\nnum_envs=8\n'
+    '[study]\nmotion_files=["motion.npz"]\nseeds=[2718]\noutput="."\n'
+    + ("external_measurement_hz = [7.5, 1]" if condition else "")
   )
   monkeypatch.setattr(
     cli, "load_checkpoints", lambda *a: ({}, {}, {"heading_std": 0.05})
@@ -190,14 +195,36 @@ def test_cli_default_and_opt_in_noise_scans(
     cli, "run", lambda args, clips, manifest, *a: manifests.append(manifest)
   )
   monkeypatch.setattr(cli, "frequency_report", lambda folder: None)
-  args = ["eval_eit_tracking_v8", "run"]
+  args = ["eval_eit_tracking_v8", "run", "--config", str(config)]
   if condition:
     args.extend(["--condition", condition])
   monkeypatch.setattr(sys, "argv", args)
   cli.main()
-  assert [m["heading_hz"] for m in manifests] == list(FREQUENCIES)
+  assert [m["heading_hz"] for m in manifests] == (
+    [1, 7.5] if condition else list(FREQUENCIES)
+  )
   assert all(
     (m["kappa_b"], m["kappa_o"], m["heading_std"]) == (prior, sensor, 0.05)
     for m in manifests
   )
   assert {p.name for p in (tmp_path / "full").iterdir()} == {condition or "nominal"}
+
+
+@pytest.mark.parametrize("rates", [[], [1, 1.0], -1, 51, float("nan"), True])
+def test_study_rejects_invalid_frequencies(rates):
+  from supermimic.measurement_frequency import study_frequencies
+
+  with pytest.raises(ValueError, match="external_measurement_hz"):
+    study_frequencies(rates)
+
+
+def test_configured_fractional_packet_cadence():
+  from supermimic.measurement_frequency import study_frequencies
+
+  rates = study_frequencies([7.5, 0, 50.0])
+  assert rates == [0, 7.5, 50]
+  for hz in rates:
+    observations = HeadingObservations(
+      [("motion", 1)], 200, hz, 0.02, "cpu", xy_std=0.05
+    )
+    assert observations.valid.sum() == 4 * hz

@@ -11,6 +11,7 @@ import torch
 from mjlab.tasks.registry import load_env_cfg
 
 import supermimic.tasks  # noqa: F401
+from supermimic.eit_methods import METHODS
 from supermimic.estimator import FilterConfig
 from supermimic.models import ProcessNoiseConfig
 from supermimic.motion_command import MotionCommandCfg
@@ -37,7 +38,7 @@ def main():
   parser.add_argument(
     "--device", default="cuda:0" if torch.cuda.is_available() else "cpu"
   )
-  parser.add_argument("--group", choices=("A", "B", "C"), default="B")
+  parser.add_argument("--group", choices=METHODS, default="mean")
   parser.add_argument("--seed", type=int, default=2026)
   parser.add_argument("--num-envs", type=int, default=8)
   parser.add_argument("--rounds", type=int, default=10)

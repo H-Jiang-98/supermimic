@@ -27,12 +27,11 @@ from supermimic.critic_inputs import (
   CriticInputConfig,
   critic_state_features,
 )
-from supermimic.eit_methods import BASELINES, LOCAL_METHODS
+from supermimic.eit_methods import METHODS
 from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator_inputs import (
   EITInputConfig,
   EpisodeAlignment,
-  build_actor_critic_goals,
 )
 from supermimic.learners.belief_policy_learner import (
   BeliefActorCriticPolicyLearner,
@@ -43,7 +42,6 @@ from supermimic.local_control import privileged_goal
 from supermimic.models import _CudaGraphNormalization
 from supermimic.posterior_replay import (
   POSTERIOR_REPLAY_VERSION,
-  unpack_belief,
 )
 from supermimic.representations import GenCoordRepresentation
 from supermimic.runners.belief_training import (
@@ -52,11 +50,8 @@ from supermimic.runners.belief_training import (
 )
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.runners.run_config import (
-  EIT_INITIALIZATION_VERSION,
-  EIT_POLICY_TRAINING_VERSION,
-  EIT_V8_INITIALIZATION_VERSION,
-  EIT_V8_POLICY_TRAINING_VERSION,
-  LEGACY_INITIALIZATION_VERSION,
+  INITIALIZATION_VERSIONS,
+  POLICY_TRAINING_VERSIONS,
   validate_eit_checkpoint_contract,
 )
 from supermimic.runners.supermimic_runner import (
@@ -203,11 +198,8 @@ class EITTraining(BeliefModelTraining):
   ):
     if runner.replay_buffer.replay_mode != "full":
       raise ValueError("EIT policy starts require full replay")
-    if (
-      runner.cfg.estimator_inputs is None
-      or not runner.cfg.estimator_inputs.local_control
-    ):
-      raise ValueError("EIT v7 training requires prop_kp, gt, mean or belief")
+    if runner.cfg.estimator_inputs is None:
+      raise ValueError("EIT tracking requires gt, mean or belief")
     if (
       runner.cfg.replay_ratio != 0
       and runner.replay_buffer.buffer_size < runner.cfg.mean.window_frames
@@ -219,11 +211,8 @@ class EITTraining(BeliefModelTraining):
     # Reuse all model-loop preconditions, then explicitly undo its fixed-actor mode.
     super().__init__(runner, cfg or EITTrainingCfg())
     if self.cfg.lambda_nll is not None:
-      if (
-        not runner.cfg.estimator_inputs.v8
-        or runner.cfg.estimator_inputs.group not in ("mean", "belief")
-      ):
-        raise ValueError("lambda_nll requires v8 mean or belief")
+      if runner.cfg.estimator_inputs.group not in ("mean", "belief"):
+        raise ValueError("lambda_nll requires a mean or belief policy")
       if (
         self.cfg.lambda_nll > 0
         and runner.cfg.replay_ratio != 0
@@ -376,13 +365,12 @@ class EITTraining(BeliefModelTraining):
       self.actor.obs_normalizer,
       cast(_CudaGraphNormalization, self.actor.goal_normalizers["motion"]),
       *cast(BeliefCritic, self.policy.critic).normalizers(),
-      *((self.actor.condition_normalizer,) if not self.inputs.v8 else ()),
     )
     staged = deepcopy(live)
     for module in staged:
       module.train()
     storage = replay._storage.select(
-      *(("tracking_error",) if self.inputs.v8 else ()),
+      "tracking_error",
       "state",
       "actor_obs",
       "sim_ctx",
@@ -390,20 +378,11 @@ class EITTraining(BeliefModelTraining):
       "alignment_rotation",
       "alignment_translation",
     )
-    rows, slots, pslots = fresh_locations
+    rows, slots, _ = fresh_locations
     try:
       with timer.measure("posterior_cache_read_seconds"):
         batch = cast(TensorDict, storage[rows, slots])
-        posterior = (
-          None
-          if env.unfiltered_policy or self.inputs.v8
-          else unpack_belief(
-            cache.storage["posterior_mean"][rows, pslots],
-            cache.storage["posterior_sqrt_tril"][rows, pslots],
-            dtype=batch["state"].dtype,
-          ).to_actor_input()
-        )
-      values = self._normalization_inputs(batch, posterior)
+      values = self._normalization_inputs(batch)
       for module, value in zip(staged, values, strict=True):
         module.update(value)
       if not torch.stack(
@@ -418,7 +397,7 @@ class EITTraining(BeliefModelTraining):
       self.actor.eval()
       self.policy.critic.eval()
 
-  def _normalization_inputs(self, batch, posterior):
+  def _normalization_inputs(self, batch):
     """Construct the fitted channels in actor/critic normalizer order."""
     env = self.runner.wm_env
     representation, motion = (
@@ -441,27 +420,15 @@ class EITTraining(BeliefModelTraining):
     aux = representation.extract_aux_state(state)
     rep = representation.represent(state)
     truth = LieState.from_rep(aux, rep)
-    if self.inputs.v8:
-      assert reference.local is not None
-      # All fitted channels are already recorded frames or truth/reference.
-      # Do not unpack posterior factors or re-project uncertainty for statistics.
-      return (
-        torch.cat((sensor, batch["tracking_error"]), -1),
-        reference.local.goal,
-        critic_state_features(truth),
-        privileged_goal(truth, reference),
-        sensor,
-      )
-    goal, condition, critic_goal = build_actor_critic_goals(
-      env.estimator_input_config, truth, posterior, reference, batch["sim_ctx"]
-    )
+    assert reference.local is not None
+    # All fitted channels are already recorded frames or truth/reference.
+    # Do not unpack posterior factors or re-project uncertainty for statistics.
     return (
-      sensor,
-      goal,
+      torch.cat((sensor, batch["tracking_error"]), -1),
+      reference.local.goal,
       critic_state_features(truth),
-      critic_goal,
+      privileged_goal(truth, reference),
       sensor,
-      condition[..., :-29],
     )
 
   def policy_episode_ids(self) -> list[int]:
@@ -507,11 +474,7 @@ class EITTraining(BeliefModelTraining):
       scheduler=self.should_train.state_dict(),
       return_sampler=sampler.state_dict() if sampler is not None else None,
       wandb_run=self._wandb_run,
-      version=(
-        EIT_V8_POLICY_TRAINING_VERSION
-        if self.inputs.v8
-        else EIT_POLICY_TRAINING_VERSION
-      ),
+      version=POLICY_TRAINING_VERSIONS[self.inputs.policy_version],
       posterior_replay_protocol=POSTERIOR_REPLAY_VERSION,
       model_revision=self.runner._dynamics.model_revision,
       critic=deepcopy(self.policy.critic.checkpoint()),
@@ -521,22 +484,18 @@ class EITTraining(BeliefModelTraining):
       actor_version=parameter_digest(self.actor),
       critic_version=parameter_digest(self.policy.critic),
     )
-    if self.inputs.v8:
-      state["collection_rng"] = self.runner.collection_observations.state_dict()
+    state["collection_rng"] = self.runner.collection_observations.state_dict()
     return state
 
   @staticmethod
   def _check_checkpoint_version(state: dict) -> None:
     validate_eit_checkpoint_contract(state, stage="policy")
-    if state["runner_config"]["estimator_inputs"]["group"] not in LOCAL_METHODS:
-      raise ValueError("EIT v7 training requires prop_kp, gt, mean or belief")
+    if state["runner_config"]["estimator_inputs"]["group"] not in METHODS:
+      raise ValueError("EIT tracking requires gt, mean or belief")
 
   def load_state_dict(self, state: dict) -> None:
     self._check_checkpoint_version(state)
-    if self.inputs.v8:
-      self.runner.collection_observations.validate_state_dict(
-        state.get("collection_rng")
-      )
+    self.runner.collection_observations.validate_state_dict(state.get("collection_rng"))
     scheduler = deepcopy(self.should_train)
     scheduler.load_state_dict(state.get("scheduler"))
     for name in ("collected_steps", "skipped_update_groups"):
@@ -610,8 +569,7 @@ class EITTraining(BeliefModelTraining):
     self.policy.critic.eval().requires_grad_(True)
 
   def _restart_after_restore(self, state):
-    if self.inputs.v8:
-      self.runner.collection_observations.load_state_dict(state["collection_rng"])
+    self.runner.collection_observations.load_state_dict(state["collection_rng"])
     sampler = getattr(self.runner, "_sampler", None)
     if sampler is not None:
       sampler.load_state_dict(state["return_sampler"])
@@ -742,7 +700,7 @@ class EITTraining(BeliefModelTraining):
         if sweep.lambda_nll > 0:
           fit_options.update(
             estimator=runner.posterior_provider.estimator,
-            heading_std=runner.cfg.heading_std,
+            heading_std=runner.cfg.external_std,
           )
       ready = bool(
         len(fit_starts[0])
@@ -1071,12 +1029,11 @@ class EITTraining(BeliefModelTraining):
           **{"Budget/" + k: v for k, v in budget.items()},
           **{"Perf/" + k: v for k, v in seconds.items()},
         }
-        if runner.cfg.estimator_inputs.v8:
-          packet_skips, filter_skips = (
-            runner.collection_observations.heading_skips.tolist()
-          )
-          losses["Collection/heading_packets_skipped"] = packet_skips
-          losses["Collection/heading_corrections_skipped"] = filter_skips
+        packet_skips, filter_skips = (
+          runner.collection_observations.heading_skips.tolist()
+        )
+        losses["Collection/heading_packets_skipped"] = packet_skips
+        losses["Collection/heading_corrections_skipped"] = filter_skips
         # Keep original EIT diagnostics for reports and checkpoint log recovery.
         for key in mean_loss_keys:
           source = "Model/" + key
@@ -1137,8 +1094,7 @@ class EITTraining(BeliefModelTraining):
         collected = 0
         seconds.clear()
         budget.clear()
-        if runner.cfg.estimator_inputs.v8:
-          runner.collection_observations.heading_skips.zero_()
+        runner.collection_observations.heading_skips.zero_()
 
       try:
         with ThreadPoolExecutor(max_workers=1) as uploader:
@@ -1211,7 +1167,7 @@ class EITTraining(BeliefModelTraining):
     first = full["state_dict"]["mlp.0.weight"]
     if self._initial_critic_tail is not None:
       first = torch.cat((first, self._initial_critic_tail.to(first)), dim=1)
-    groups = ("gt", "mean", "belief") if self.inputs.v8 else LOCAL_METHODS
+    groups = METHODS
     for group in groups:
       inputs = replace(self.inputs, group=group, residual_actor=False)
       actors[group] = deepcopy(
@@ -1226,9 +1182,7 @@ class EITTraining(BeliefModelTraining):
     world_model = deepcopy(runner._wm.bundle())
     world_model["dynamics"].pop("model_revision", None)
     return {
-      "version": (
-        EIT_V8_INITIALIZATION_VERSION if self.inputs.v8 else EIT_INITIALIZATION_VERSION
-      ),
+      "version": INITIALIZATION_VERSIONS[self.inputs.policy_version],
       "generation_group": runner.cfg.estimator_inputs.group,
       "generation_seed": self.training_seed,
       "world_model": world_model,
@@ -1246,20 +1200,11 @@ class EITTraining(BeliefModelTraining):
     ):
       raise ValueError("Initialization cannot replace an active training run")
     version = bundle.get("version")
-    if self.inputs.v8:
-      if version != EIT_V8_INITIALIZATION_VERSION:
-        raise ValueError("v8 requires v8 shared initialization")
-      groups = ("gt", "mean", "belief")
-    elif version == EIT_INITIALIZATION_VERSION:
-      groups = LOCAL_METHODS
-    elif version == LEGACY_INITIALIZATION_VERSION:
-      groups = ("mean", "belief")
-      if self.runner.cfg.estimator_inputs.group in BASELINES:
-        raise ValueError(
-          "Baseline training requires a four-method initialization bundle"
-        )
-    else:
-      raise ValueError("Unsupported EIT initialization")
+    if version != INITIALIZATION_VERSIONS[self.inputs.policy_version]:
+      raise ValueError(
+        f"{self.inputs.policy_version} requires matching shared initialization"
+      )
+    groups = METHODS
     if bundle.get("generation_seed") not in (None, self.training_seed):
       raise ValueError("Initialization seed differs from the training seed")
     runner = self.runner
@@ -1315,7 +1260,7 @@ class EITTraining(BeliefModelTraining):
     )
     load_actor_checkpoint(self.actor, init_config, bundle["actors"][group])
     self.policy.critic.load_checkpoint(bundle["critics"][group])
-    if group in BASELINES:
+    if group == "gt":
       full_weight = bundle["critics"]["mean"]["state_dict"]["mlp.0.weight"]
       self._initial_critic_tail = (
         full_weight[:, self.policy.critic.input_dim :]

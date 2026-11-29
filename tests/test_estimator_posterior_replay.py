@@ -397,7 +397,7 @@ def test_populated_restore_preserves_old_replay_on_failure_and_clears_it_on_succ
 def test_physical_heads_remain_diagnostic_even_when_unsaved_and_expire_with_raw_frames():
   runner = _collection_runner("full")
   runner.replay_buffer.enable_posterior_cache(2, 5)
-  stochastic, _, _ = setup_env("B")
+  stochastic, _, _ = setup_env("mean")
   runner._dynamics = runner.wm_env.dynamics = runner._wm.dynamics = stochastic.dynamics
   runner.cfg.process_noise = stochastic.dynamics.process_noise_config
   provider, _ = runner.configure_belief_filter()

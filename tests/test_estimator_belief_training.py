@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from tensordict import TensorDict
 
+from supermimic.collection_observations import CollectionObservations
+from supermimic.estimator_inputs import EpisodeAlignment
 from supermimic.learners.two_stage_wm import (
   CovarianceFitCfg,
   MeanFitCfg,
@@ -34,7 +35,7 @@ from tests.test_estimator_two_stage_wm import fixture
 class _RoundRunner(SuperMimicRunner):
   """Deterministic physical stream; production providers/actor/replay are real."""
 
-  def __init__(self, seed=31, replay_mode="full", group="B"):
+  def __init__(self, seed=31, replay_mode="full", group="mean"):
     estimator, source = fixture(episodes=(4,), seed=seed)
     self.template = source.retained_frames([0])
     self.replay_mode = replay_mode
@@ -56,10 +57,17 @@ class _RoundRunner(SuperMimicRunner):
       mean=MeanFitCfg(batch_size=2, num_batches=1, window_frames=3),
       cov=CovarianceFitCfg(batch_size=2, validation_pairs=4),
     )
-    self._representation.local_control = self.cfg.estimator_inputs.local_control
+    self._representation.local_control = True
+    self.collection_observations = CollectionObservations(self.cfg, "cpu", seed)
     self.device = "cpu"
     self.env = SimpleNamespace(num_envs=2)
     self.motion = make_mock_motion()
+    for key, value in vars(self.motion).items():
+      if isinstance(value, torch.Tensor) and value.is_floating_point():
+        setattr(self.motion, key, value.double())
+    self.motion_cmd = SimpleNamespace(
+      reference_alignment=EpisodeAlignment.identity(2, dtype=torch.float64)
+    )
     self.motion.joint_pos.zero_()
     self.motion.joint_vel.zero_()
     self._wm = WorldModel(
@@ -93,6 +101,8 @@ class _RoundRunner(SuperMimicRunner):
       if self._episode_id is None
       else self._episode_id + self.env.num_envs
     )
+    self._sim_history = self._v8_history = None
+    self._v8_packet = self._v8_gt_noise = None
     self.index = 0
     self.previous = torch.zeros(2, 29, dtype=torch.float64)
     self.reset_count += 1
@@ -106,29 +116,20 @@ class _RoundRunner(SuperMimicRunner):
     mean = LieState.from_full(frame["state"])
     measurement = self.posterior_provider.estimator.observation(mean)
     sensor = torch.cat((measurement, self.previous), -1)
-    reset = torch.full((2,), self.index == 0)
-    prepared = self.posterior_provider.prepare(
-      measurement=measurement,
-      previous_action=self.previous,
-      reset_mask=reset,
-      context=frame["sim_ctx"],
-      episode_id=self._episode_id,
-      time_index=torch.full((2,), self.index),
-      reset_truth=mean if self.index == 0 else None,
-    )
-    self.posterior_provider.commit(prepared)
-    obs = TensorDict(
-      {
-        "history": sensor[:, None].expand(2, 5, 93),
-        "goal_motion": sensor.new_zeros(2, self.cfg.estimator_inputs.goal_dim),
-      },
-      [2],
+    self._time_index = torch.full((2,), self.index)
+    self._measurement_reset = self._time_index == 0
+    self._posterior_ready = False
+    self._v8_packet = self._v8_gt_noise = None
+    self._sim_history = sensor[:, None].repeat(1, 5, 1)
+    aux, rep = mean.to_rep()
+    obs = self._build_sim_obs_td(
+      rep,
+      aux,
+      sensor,
+      frame.get("motion_time", self._time_index) % self.motion.motion_ends[-1],
+      frame["sim_ctx"],
     )
     actor = self.policy_learner.actor
-    if self.cfg.estimator_inputs.local_control:
-      obs["task_uncertainty"] = sensor.new_zeros(
-        2, actor.condition_normalizer._mean.shape[-1] + 29
-      )
     action = actor(obs)
     frame["actor_obs"], frame["action"], frame["prev_action"] = (
       sensor,
@@ -144,6 +145,10 @@ class _RoundRunner(SuperMimicRunner):
       )
       self.replay_buffer.insert(frame.select(*MODEL_REPLAY_FIELDS))
     else:
+      frame["tracking_error"] = obs["history"][:, -1, 93:]
+      frame["heading"], frame["heading_valid"] = self._v8_packet[:2]
+      if len(self._v8_packet) == 4:
+        frame["xy"], frame["xy_valid"] = self._v8_packet[2:]
       self.replay_buffer.insert(
         frame,
         head_priors=self.posterior_provider.state.head_priors,

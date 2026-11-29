@@ -46,7 +46,7 @@ def playback(tmp_path):
   # Keep the test focused on clip/explicit reset, independent of random policy falls.
   env_cfg.terminations = {"motion_end": env_cfg.terminations["motion_end"]}
   cfg = SuperMimicRunnerCfg.for_estimator_inputs(
-    "C",
+    "belief",
     dynamics_hidden_dims=(16,),
     actor_hidden_dims=(16,),
     process_noise=ProcessNoiseConfig(hidden_dims=(8,)),
@@ -120,9 +120,7 @@ def test_native_pause_single_step_and_real_reset_use_adapter(playback):
   assert adapter.provider.state.time_index.tolist() == [1]
   viewer.reset_environment()
   assert adapter.provider.state is None
-  assert torch.equal(
-    adapter.history, adapter.history[:, -1:].expand_as(adapter.history)
-  )
+  assert adapter.history is None
   assert torch.all(adapter.episode_id > previous_episode)
   assert viewer.step_and_predict(force=True), viewer._last_error
   assert adapter.provider.state.time_index.tolist() == [1]
@@ -194,9 +192,7 @@ def test_viser_start_here_resets_after_gui_pose_and_refreshes_observations(playb
   assert adapter.provider.state is None
   assert adapter.time_index.tolist() == [0]
   assert torch.all(adapter.episode_id > previous_episode)
-  assert torch.equal(
-    adapter.history, adapter.history[:, -1:].expand_as(adapter.history)
-  )
+  assert adapter.history is None
   torch.testing.assert_close(
     reset.call_args.args[0]["full_state"], viewer.env.get_observations()["full_state"]
   )
@@ -214,13 +210,13 @@ def test_reference_scrub_reuses_posterior_and_measurement_but_refreshes_goal(pla
   previous_history = adapter.history.clone()
   previous_goal = adapter.last_inputs["goal_motion"].clone()
   # Give the target frame a different joint reference so cached goal reuse is visible.
-  command.motion.joint_pos[5] += 0.2
+  command.motion.joint_pos[6] += 0.2
   command.time_steps[:] = 5
   rng = torch.random.get_rng_state()
   actions = adapter.act(viewer.env.get_observations())
   assert torch.isfinite(actions).all()
   assert adapter.provider.state is previous_state
-  assert torch.equal(adapter.history, previous_history)
+  assert torch.equal(adapter.history[..., :93], previous_history[..., :93])
   assert torch.equal(torch.random.get_rng_state(), rng)
   assert not torch.equal(adapter.last_inputs["goal_motion"], previous_goal)
 
@@ -289,7 +285,7 @@ def test_local_eit_play_rejects_old_checkpoint_before_starting_viewer(tmp_path):
   checkpoint = tmp_path / "training.pt"
   torch.save({"version": "eit_training_v2", "stage": "policy"}, checkpoint)
   cfg = play.PlayConfig(eit_checkpoint=checkpoint, motion_file="walk.npz", device="cpu")
-  with pytest.raises(ValueError, match=EIT_POLICY_TRAINING_VERSION):
+  with pytest.raises(ValueError, match="v8 or v9"):
     play.play(TASK, cfg)
 
 

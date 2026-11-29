@@ -13,7 +13,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from supermimic.eit_methods import BASELINES, LOCAL_METHODS
+from supermimic.eit_methods import METHODS, POLICY_VERSIONS
+from supermimic.measurement_frequency import training_frequency_range
 
 JACOBIAN_GRAD_OPTIONS = (
   "cov_fit_transition_jacobian_grad",
@@ -63,6 +64,12 @@ def _training_args(settings: dict) -> list[str]:
       raise ValueError(f"Invalid [training] option: {name}")
     if name == "max_episode_steps" and (type(value) is not int or value < 1):
       raise ValueError("training.max_episode_steps must be a positive integer")
+    if name == "external_measurement_hz":
+      if "heading_min_hz" in settings or "heading_max_hz" in settings:
+        raise ValueError("Use external_measurement_hz or heading_min_hz/heading_max_hz")
+      lo, hi = training_frequency_range(value)
+      args.extend([f"--heading-min-hz={lo}", f"--heading-max-hz={hi}"])
+      continue
     flag = "--" + name.replace("_", "-")
     if name in JACOBIAN_GRAD_OPTIONS:
       if type(value) is not bool:
@@ -174,12 +181,13 @@ def plan(config: dict, base: Path):
   init_template = config["paths"].get("initialization_file", "")
   checkpoint_root = base / Path(config["paths"]["checkpoint_root"]).expanduser()
   methods = config["methods"]
-  if not methods or set(methods) - set(LOCAL_METHODS):
+  if not methods or set(methods) - set(METHODS):
     raise ValueError("Unknown or empty EIT method selection")
   prepare = defaultdict(list)
   train = defaultdict(list)
   seed_jobs = {}
-  baseline_for_seed = {}
+  if config["training"].get("policy_version") not in POLICY_VERSIONS:
+    raise ValueError("Expected training.policy_version v8 or v9")
   jobs = [
     (group, method)
     for group, entries in methods.items()
@@ -206,11 +214,8 @@ def plan(config: dict, base: Path):
     weight = method.get("lambda_NLL")
     suffix = ""
     if weight is not None:
-      if config["training"].get("policy_version") != "v8" or group not in (
-        "mean",
-        "belief",
-      ):
-        raise ValueError("lambda_NLL variants require v8 mean or belief")
+      if group not in ("mean", "belief"):
+        raise ValueError("lambda_NLL variants require a mean or belief policy")
       if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
         raise ValueError("lambda_NLL must be finite and nonnegative")
       weight = float(weight) or 0.0
@@ -243,8 +248,6 @@ def plan(config: dict, base: Path):
       args = [*common, "--seed", str(seed), "--initialization", str(init)]
       if not init_template:
         seed_jobs.setdefault(seed, (gpu, args))
-        if group in BASELINES:
-          baseline_for_seed.setdefault(seed, group)
       for residual in residuals:
         variant = f"{group}-{'residual' if residual else 'direct'}"
         variant += suffix
@@ -266,10 +269,8 @@ def plan(config: dict, base: Path):
             str(destination),
           ]
         )
-  for seed, (gpu, args) in seed_jobs.items():
-    # A seed shared with any baseline requires all four methods in its bundle.
-    group = baseline_for_seed.get(seed, "mean")
-    prepare[gpu].append([*args, "--group", group, "--prepare-initialization"])
+  for gpu, args in seed_jobs.values():
+    prepare[gpu].append([*args, "--group", "mean", "--prepare-initialization"])
   return environment, motion, (prepare, train)
 
 
@@ -330,7 +331,7 @@ async def launch(phases, environment):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--config", type=Path, default=Path("train_eit_v7.toml"))
+  parser.add_argument("--config", type=Path, default=Path("train_eit_v9.toml"))
   parser.add_argument(
     "--dry-run", action="store_true", help="Print GPU queues without starting workers"
   )

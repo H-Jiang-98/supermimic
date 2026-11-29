@@ -19,3 +19,7 @@
 |---|---:|---|---|---|
 | full | 10,240 | [校准图](merged_50k_30k/full/posterior-odometry/calibration-observable.png) | [校准图](merged_50k_30k/full/posterior-odometry/calibration-xy-yaw.png) | [漂移图](merged_50k_30k/full/posterior-odometry/odometry.png) · [指标表](merged_50k_30k/full/posterior-odometry/odometry.csv) |
 | pilot | 32 | [校准图](merged_50k_30k/pilot/posterior-odometry/calibration-observable.png) | [校准图](merged_50k_30k/pilot/posterior-odometry/calibration-xy-yaw.png) | [漂移图](merged_50k_30k/pilot/posterior-odometry/odometry.png) · [指标表](merged_50k_30k/pilot/posterior-odometry/odometry.csv) |
+
+## 同训练步数的 Belief NLL 扫描
+
+五个 λ 在四档航向频率下的 12,800 条配对轨迹。[正式结果与解读](belief_nll_sweep_30k/README.md) · [相对 λ=0 的变化](belief_nll_sweep_30k/full/lambda-comparison/lambda-vs-zero.png)

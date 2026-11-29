@@ -60,7 +60,7 @@ def inputs_for(learner):
   return starts, noises
 
 
-@pytest.mark.parametrize("group", ["C", "belief"])
+@pytest.mark.parametrize("group", ["mean", "belief"])
 def test_prepare_rollout_views_match_per_frame_without_extra_scalar_reads(group):
   env, _, _ = setup_env(group)
   env.motion.motion_ends = torch.tensor([2, 10])
@@ -86,7 +86,7 @@ def test_prepare_rollout_views_match_per_frame_without_extra_scalar_reads(group)
       reference_tensors.append,
       describe=True,
     )
-    assert len(reference_tensors) == (13 if group == "belief" else 10)
+    assert len(reference_tensors) == 13
     for step in range(horizon + 1):
       current = torch.minimum(starts.motion_times + step, torch.tensor([1, 9, 9]))
       torch.testing.assert_close(prepared.motion_times[step], current)
@@ -135,9 +135,11 @@ def test_prepare_rollout_rejects_invalid_bootstrap_reference(field, message):
     prepare_rollout(env, starts, 2, torch.zeros(2, 1, 70), torch.zeros(2, 1, 64))
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 @pytest.mark.parametrize("backend", ["vmap", "increment"])
-def test_every_frame_and_actor_gradient_match_transactional_rollout(group, backend):
+def test_every_frame_and_actor_gradient_match_transactional_rollout(
+  group, backend, monkeypatch
+):
   learner = real_setup(group)
   env = learner.wm_env
   estimator = env.posterior_provider.estimator
@@ -150,6 +152,18 @@ def test_every_frame_and_actor_gradient_match_transactional_rollout(group, backe
       learner.actor.film[-1].weight.normal_(std=0.01)
   starts, noises = inputs_for(learner)
   prepared = prepare_rollout(env, starts, 2, *noises)
+  if group == "gt":
+    # The stateful oracle draws GT perturbations on demand. Replay the same draws
+    # for both frame-by-frame and whole-horizon comparisons.
+    original_noise = torch.randn_like
+    fixed_noise = iter((*noises[2], *noises[2]))
+
+    def matched_noise(tensor, *args, **kwargs):
+      if tensor.shape == noises[2].shape[1:]:
+        return next(fixed_noise)
+      return original_noise(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "randn_like", matched_noise)
   state = prepared.state
   obs, invalid = observe(env, prepared, state, 0)
   original = env.reset_prepared(starts)
@@ -165,12 +179,16 @@ def test_every_frame_and_actor_gradient_match_transactional_rollout(group, backe
     )
     actual, bad = observe(env, prepared, state, t + 1)
     assert not (invalid | failed | bad).any()
-    torch.testing.assert_close(
-      state.belief.mean.to_full(), env.posterior_provider.state.belief.mean.to_full()
-    )
-    torch.testing.assert_close(
-      state.belief.covariance_sqrt, env.posterior_provider.state.belief.covariance_sqrt
-    )
+    if group == "gt":
+      assert state.belief is None
+    else:
+      torch.testing.assert_close(
+        state.belief.mean.to_full(), env.posterior_provider.state.belief.mean.to_full()
+      )
+      torch.testing.assert_close(
+        state.belief.covariance_sqrt,
+        env.posterior_provider.state.belief.covariance_sqrt,
+      )
     torch.testing.assert_close(dict(actual.items()), dict(old.items()))
     torch.testing.assert_close((actual_reward, actual_done), (reward, done))
     losses[0] = losses[0] + reward.sum() + old["critic"].square().mean()
@@ -179,8 +197,8 @@ def test_every_frame_and_actor_gradient_match_transactional_rollout(group, backe
     torch.autograd.grad(losses[0], actions)[0],
     torch.autograd.grad(losses[1], actions)[0],
   )
-  result = learner._rollout_result(starts, *noises, 2)
-  expected = learner._rollout_kernel(None, *noises, 2, starts=starts)
+  result = learner._rollout_result(starts, *noises[:2], 2, *noises[2:])
+  expected = learner._rollout_kernel(None, *noises[:2], 2, starts=starts)
   for name in (
     "returns",
     "critic_data",
@@ -190,7 +208,12 @@ def test_every_frame_and_actor_gradient_match_transactional_rollout(group, backe
     "bootstrap",
   ):
     torch.testing.assert_close(getattr(result, name), getattr(expected, name))
-  parameters = tuple(learner.actor.parameters())
+  parameters = tuple(
+    p
+    for opt in learner.actor_optimizers
+    for group in opt.param_groups
+    for p in group["params"]
+  )
   torch.testing.assert_close(
     torch.autograd.grad(result.returns.sum(), parameters),
     torch.autograd.grad(expected.returns.sum(), parameters),
@@ -238,13 +261,13 @@ def test_mid_rollout_failure_rejects_whole_update(failure, monkeypatch):
     )
   )
   env = learner.wm_env
-  original = learner._actor_with_aux
+  original = learner._decode
   calls = 0
 
-  def actor(obs):
+  def actor(*inputs):
     nonlocal calls
     calls += 1
-    action, aux = original(obs)
+    action, scale, shift = original(*inputs)
     if calls == 3:  # after the first microbatch already accumulated gradients
       if failure == "action":
         action = action + float("inf")  # finite after clipping, but still invalid
@@ -253,9 +276,9 @@ def test_mid_rollout_failure_rejects_whole_update(failure, monkeypatch):
           next(env.dynamics.parameters()).add_(0.01)
       elif failure == "motion":
         env.motion.joint_pos.add_(0.01)
-    return action, aux
+    return action, scale, shift
 
-  monkeypatch.setattr(learner, "_actor_with_aux", actor)
+  monkeypatch.setattr(learner, "_decode", actor)
   if failure == "reward":
     step = env._wm_step_kernel
 
@@ -285,11 +308,11 @@ def test_mid_rollout_failure_rejects_whole_update(failure, monkeypatch):
   )
 
 
-@pytest.mark.parametrize("group", ["A", "B", "C"])
+@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
 def test_single_sample_uses_mean_with_observation_noise_and_actor_gradients(group):
   learner = real_setup(group)
   learner.cfg = replace(learner.cfg, num_samples=1)
-  starts, (process, measurement) = inputs_for(learner)
+  starts, (process, measurement, *gt_noise) = inputs_for(learner)
   env = learner.wm_env
   env.dynamics.requires_grad_(False)
   learner.critic.requires_grad_(False)
@@ -300,20 +323,27 @@ def test_single_sample_uses_mean_with_observation_noise_and_actor_gradients(grou
       env.dynamics, "noise_factor", wraps=env.dynamics.noise_factor
     ) as covariance,
   ):
-    expected = learner._rollout_result(starts, process, measurement, 2)
+    expected = learner._rollout_result(starts, process, measurement, 2, *gt_noise)
     assert mean.call_count == 2
-    assert covariance.call_count > 0  # The filter still propagates process covariance.
-    actual = learner._rollout_result(starts, torch.ones_like(process), measurement, 2)
+    assert (covariance.call_count > 0) == (group != "gt")
+    actual = learner._rollout_result(
+      starts, torch.ones_like(process), measurement, 2, *gt_noise
+    )
     torch.testing.assert_close(actual.final_state.rep, expected.final_state.rep)
     torch.testing.assert_close(actual.final_state.aux, expected.final_state.aux)
     torch.testing.assert_close(actual.returns, expected.returns)
-    parameters = tuple(learner.actor.parameters())
+    parameters = tuple(
+      p
+      for opt in learner.actor_optimizers
+      for group in opt.param_groups
+      for p in group["params"]
+    )
     expected_grad = torch.autograd.grad(expected.returns.sum(), parameters)
     actual_grad = torch.autograd.grad(actual.returns.sum(), parameters)
     torch.testing.assert_close(actual_grad, expected_grad)
     assert sum(g.square().sum() for g in actual_grad) > 0
     without_measurement = learner._rollout_result(
-      starts, process, torch.zeros_like(measurement), 2
+      starts, process, torch.zeros_like(measurement), 2, *gt_noise
     )
     assert not torch.equal(
       actual.final_state.history, without_measurement.final_state.history
@@ -323,10 +353,10 @@ def test_single_sample_uses_mean_with_observation_noise_and_actor_gradients(grou
 
 def test_multiple_samples_keep_stochastic_dynamics():
   learner = real_setup()
-  starts, (process, measurement) = inputs_for(learner)
+  starts, (process, measurement, *gt_noise) = inputs_for(learner)
   dynamics = learner.wm_env.dynamics
   with patch.object(dynamics, "sample", wraps=dynamics.sample) as sample:
-    actual = learner._rollout_result(starts, process, measurement, 2)
+    actual = learner._rollout_result(starts, process, measurement, 2, *gt_noise)
     assert sample.call_count == 2
     noiseless = learner._rollout_result(
       starts, torch.zeros_like(process), measurement, 2

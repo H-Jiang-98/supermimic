@@ -1,0 +1,116 @@
+[paths]
+environment_root = "/mnt/cpfs/zbl-cpfs-new/USERS/leojiang/supermimic_ws" # 使用 .venv/bin/python
+dataset_root = "/mnt/cpfs/zbl-cpfs-new/dataset/leojiang/supermimic_ws"
+motion_file = "motions/*.npz" # 相对 dataset_root；支持单个 NPZ 或 glob。
+checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
+# 留空时按原流程准备初始化。可填绝对路径或相对 checkpoint_root 的路径，多 seed 用 {seed}。
+# 例如 "eit_v9_Lafan_h32_2048envs_belief_NLLsweep_stride1_30k/init/seed{seed}.pt"
+initialization_file = ""
+experiment = "eit_v9_Lafan_h32_belief_long_episode_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
+
+[training]
+policy_version = "v9"
+gt_rotation_std = 0.03
+gt_position_std = 0.03
+gt_velocity_std = 0.20
+heading_dropout_probability = 0.25
+external_measurement_hz = [0.5, 5.0] # 每回合均匀抽取；写 2.5 表示固定 2.5 Hz，0 关闭。
+xy_std = 0.05 # 世界系 x、y 每轴标准差（米）
+heading_std = 0.05
+jacobian_backend = "increment" # 35 维网络增量求导，再通过积分组装 70x70 Jacobian。
+eager = false # CUDA 默认编译训练热点，true 用于 eager 对照。
+policy_cuda_graphs = true # 完整 actor–critic 更新单图回放；actor 尾批整次回退，eager=true 关闭。
+num_envs = 2048
+max_episode_steps = 1000 # 每个环境单个 episode 的控制步上限。当前 50 Hz 下为 20 秒。
+max_iterations = 30_000 # 每个环境的累计物理步数
+buffer_size = 1000
+replay_ratio = 16
+sampling_mode = "return"
+log_interval = 10
+save_interval = 1000
+posterior_save_stride = 1
+
+mean_lr = 2e-4
+mean_updates = 10
+mean_batch_size = 2048
+mean_window_frames = 8
+cov_lr = 2e-4
+cov_num_windows = 1024
+cov_horizon = 16 # 每窗的转移数，读取 H + 1 帧。
+cov_microbatch_size = 512 # 每次反传的窗口数，所有窗口共用一次 Adam 更新。
+cov_batch_size = 8192 # 旧单步模式批大小，也限制 λ=0 的单步计算分块。
+# cov_pair_budget = 143360 # 省略时按 mean_updates × mean_batch_size × (mean_window_frames − 1) 推导
+
+policy_lr = 2e-4
+critic_lr = 2e-4
+policy_updates = 1
+policy_batch_size = 2048
+policy_microbatch_size = 2048
+policy_horizon = 32
+samples = 1
+critic_epochs = 5
+critic_minibatches = 4
+# critic_microbatch_size = 128
+exploration = 0.0 # std of action noise
+mean_hidden_dims = [1024,1024,1024] # World model mean head
+cov_hidden_dims = [256, 128] # World model process covariance head
+actor_hidden_dims = [2048, 1024, 512, 256]
+film_hidden_dims = [256, 128] # FiLM MLP 隐藏层；列表长度控制深度，各元素控制宽度。
+# v8 输入为 45 维协方差编码，输出 gamma/beta 各 actor_hidden_dims[0] 维。
+# 三组使用相同 FiLM 形状；仅 belief 启用并训练，GT/mean 旁路。
+# 输出层保持零初始化；学习率沿用 policy_lr。
+critic_hidden_dims = [256, 128]
+jacobian_batch_chunk_size = 1024
+
+# 仅划分 world model fitting 的训练/在线验证数据；policy 使用所有有效后验起点。
+# 验证与训练均从有效窗口/相邻转移对中均匀、有放回抽样。
+["wm validation"]
+validation_stride = 10 # episode_id % validation_stride == 0 留作 world model 验证；>= 2。
+validation_batch_size = 128 # 每组验证窗口数；窗口长度沿用 training.mean_window_frames。
+cov_validation_windows = 128
+cov_validation_horizon = 16
+cov_validation_pairs = 2048 # 每组验证相邻转移对数量。
+
+[env.sim.mujoco]
+iterations = 20 # 当前任务默认：10； 约束求解器的外层迭代上限。
+ls_iterations = 50 # 当前任务默认：20；每次线搜索的迭代上限。
+
+# 使用 nvidia-smi 的物理 GPU 编号。每个方法的 seeds 按顺序轮流分给 gpus。
+# 方法可共用 GPU；每张卡同时只跑一个进程。删除整个方法表即可跳过该方法。
+
+[initial_belief]
+attitude = 0.03
+position = 0.03
+body_linear_velocity = 0.20
+angular_velocity = 0.12
+joint_position = 0.006
+joint_velocity = 0.30
+
+#[methods.gt]
+#gpus = [4]
+#seeds = [2027]
+#residual_actor = true
+
+#[[methods.mean]]
+#gpus = [0]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 0
+
+#[[methods.mean]]
+#gpus = [0]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 1
+
+[[methods.belief]]
+gpus = [0]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 0
+
+#[[methods.belief]]
+#gpus = [2]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 1

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tomllib
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from mjlab.utils.lab_api.math import quat_from_matrix
 
 import supermimic.tasks  # noqa: F401
 from supermimic.evaluation_diagnostics import EpisodeRecorder, PosteriorBins
+from supermimic.measurement_frequency import measurement_hz, study_frequencies
 from supermimic.motion_command import MotionCommand, MotionCommandCfg
 from supermimic.motion_loader import MotionLoader, motion_content_digest
 from supermimic.runners.eit_inference import (
@@ -329,6 +331,7 @@ def evaluate(
   seed=2026,
   posterior_bin_steps=None,
   posterior_diagnostics=True,
+  external_measurement_hz=None,
   record_path: Path | str | None = None,
   truth_actor=False,
   reference_controller=False,
@@ -350,6 +353,10 @@ def evaluate(
   )
   saved, checkpoint_sha = load_hashed_checkpoint(checkpoint, device)
   cfg = evaluation_config(saved)
+  if external_measurement_hz is not None:
+    hz = measurement_hz(external_measurement_hz)
+    cfg.heading_rate_hz = (hz, hz)
+    cfg.heading_dropout_probability = 0.0
   estimator_inputs = cfg.estimator_inputs
   assert estimator_inputs is not None  # Guaranteed by evaluation_config.
   motion_sha = file_sha256(Path(motion_file))
@@ -418,6 +425,8 @@ def evaluate(
         if steps is not None
         else TIME_LIMIT_PROTOCOLS[protocol],
         time_limit_protocol=TIME_LIMIT_PROTOCOLS[protocol],
+        external_measurement_range_hz=list(cfg.heading_rate_hz),
+        external_measurement_dropout_probability=cfg.heading_dropout_probability,
         control_period_s=env.unwrapped.step_dt,
         clip_frames=int(motion.motion_ends.item()),
         timeout_steps=env.unwrapped.max_episode_length,
@@ -446,7 +455,8 @@ def evaluate(
         path = Path(record_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = dict(
-          version="eit_diagnostic_episodes_v1",
+          version="eit_diagnostic_episodes_v2",
+          external_std=cfg.external_std,
           source="mujoco_evaluation",
           split="diagnostic",
           checkpoint_sha256=checkpoint_sha,
@@ -479,6 +489,9 @@ def evaluate(
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument(
+    "--config", type=Path, help="TOML with a single study.external_measurement_hz rate"
+  )
   parser.add_argument("--checkpoint", type=Path, required=True)
   parser.add_argument("--motion-file", type=Path, required=True)
   parser.add_argument("--device", default="cpu")
@@ -503,7 +516,9 @@ def main():
     help="Diagnostic recording with physical PD targets taken from reference joint positions",
   )
   parser.add_argument(
-    "--truth-actor", action="store_true", help="Group A training-input diagnostic"
+    "--truth-actor",
+    action="store_true",
+    help="Use the GT training observation for diagnostics",
   )
   parser.add_argument(
     "--export-onnx", type=Path, help="Export this checkpoint's CPU batch-one EIT graph"
@@ -517,9 +532,21 @@ def main():
   parser.add_argument("--output", type=Path)
   args = parser.parse_args()
   _validate_output_paths(
-    inputs=(args.checkpoint, args.motion_file, args.onnx_actor),
+    inputs=(args.checkpoint, args.motion_file, args.onnx_actor, args.config),
     outputs=(args.record, args.export_onnx, args.output),
   )
+  hz = None
+  if args.config:
+    with args.config.open("rb") as stream:
+      settings = tomllib.load(stream).get("study", {})
+    if "external_measurement_hz" not in settings:
+      parser.error("--config requires study.external_measurement_hz")
+    rates = study_frequencies(settings["external_measurement_hz"])
+    if len(rates) != 1:
+      parser.error(
+        "Single-checkpoint evaluation requires a single measurement frequency"
+      )
+    hz = rates[0]
   result = evaluate(
     args.checkpoint,
     args.motion_file,
@@ -528,6 +555,7 @@ def main():
     steps=args.steps,
     protocol=args.protocol,
     seed=args.seed,
+    external_measurement_hz=hz,
     posterior_bin_steps=args.posterior_bin_steps,
     posterior_diagnostics=not args.no_posterior_diagnostics,
     record_path=args.record,

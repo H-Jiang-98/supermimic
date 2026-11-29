@@ -10,6 +10,7 @@ import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from typing import Literal, Required, TypedDict, Unpack, overload
 
 import torch
 
@@ -21,6 +22,22 @@ from supermimic.utils.lie_state import STATE_LAYOUT_VERSION, TANGENT_VERSION, Li
 
 _FIELDS = ("rotation", "position", "velocity", "omega", "joint_pos", "joint_vel")
 PROVIDER_VERSION = "se3_body_sqrt_provider_v5"
+
+
+class _FrameInputs(TypedDict, total=False):
+  measurement: Required[torch.Tensor]
+  previous_action: Required[torch.Tensor]
+  reset_mask: Required[torch.Tensor]
+  context: torch.Tensor | None
+  episode_id: torch.Tensor | None
+  time_index: torch.Tensor | None
+  reset_truth: LieState | Callable[[torch.Tensor], LieState] | None
+  heading: torch.Tensor | None
+  heading_mask: torch.Tensor | None
+  heading_std: float | None
+  xy: torch.Tensor | None
+  xy_mask: torch.Tensor | None
+  xy_std: float | None
 
 
 @dataclass(frozen=True)
@@ -163,16 +180,68 @@ class BeliefProvider:
       raise ValueError(f"Provider {name} must be finite")
 
   @staticmethod
-  def _check_index(value, batch, device):
-    if (
-      value.shape != (batch,)
-      or value.dtype != torch.long
-      or value.device != device
-      or (value < 0).any()
-    ):
+  def _check_index_layout(value, batch, device):
+    if value.shape != (batch,) or value.dtype != torch.long or value.device != device:
+      raise ValueError("Frame indices must be int64 batch vectors on the model device")
+
+  @classmethod
+  def _check_index(cls, value, batch, device):
+    cls._check_index_layout(value, batch, device)
+    if (value < 0).any():
+      raise ValueError("Frame indices must be nonnegative")
+
+  def _classify_frame(
+    self,
+    episode_id,
+    time_index,
+    reset,
+    context,
+    next_episode,
+    next_time,
+    *,
+    reuse_committed,
+  ) -> tuple[bool, bool]:
+    """Classify a retry or a successor with one device-to-host transfer."""
+    self._check_index_layout(episode_id, len(reset), context.device)
+    self._check_index_layout(time_index, len(reset), context.device)
+    flags = {
+      "negative": ((episode_id < 0) | (time_index < 0)).any(),
+      "ordered": (
+        (time_index == next_time) & (reset | (episode_id == next_episode))
+      ).all(),
+      "has_reset": reset.any(),
+    }
+    state = self.state
+    if state is not None and state.time_index.shape == time_index.shape:
+      same_episode = episode_id == state.episode_id
+      flags["reset_reuses_id"] = (reset & same_episode).any()
+      check_context = ~reset
+      if reuse_committed:
+        flags["cached"] = (same_episode & (time_index == state.time_index)).all()
+        # A retry must match the committed context even for frame-zero rows.
+        check_context = check_context | flags["cached"]
+      if context.shape == state.context.shape:
+        flags["context_changed"] = (
+          (context != state.context).any(-1) & check_context
+        ).any()
+      else:
+        flags["context_changed"] = check_context.any()
+    results = dict(zip(flags, torch.stack(tuple(flags.values())).tolist(), strict=True))
+    if results["negative"]:
+      raise ValueError("Frame indices must be nonnegative")
+    if results.get("cached"):
+      if results["context_changed"]:
+        raise ValueError("Cached posterior context changed; rebuild or reset")
+      return True, results["has_reset"]
+    if not results["ordered"]:
       raise ValueError(
-        "Frame indices must be nonnegative int64 batch vectors on the model device"
+        "Requested frame does not follow the committed episode/time_index"
       )
+    if results.get("reset_reuses_id"):
+      raise ValueError("Episode reset requires a new episode_id")
+    if results.get("context_changed"):
+      raise ValueError("Context changed for live slots; reset or restore explicitly")
+    return False, results["has_reset"]
 
   def lookup(self, episode_id, time_index, context):
     """Return the committed Q for exactly these frames, or None for a new frame."""
@@ -191,6 +260,16 @@ class BeliefProvider:
       )
     return state.belief
 
+  @overload
+  def prepare(
+    self, *, reuse_committed: Literal[False] = False, **frame: Unpack[_FrameInputs]
+  ) -> PreparedBelief: ...
+
+  @overload
+  def prepare(
+    self, *, reuse_committed: Literal[True], **frame: Unpack[_FrameInputs]
+  ) -> PreparedBelief | BeliefState: ...
+
   def prepare(
     self,
     *,
@@ -200,12 +279,16 @@ class BeliefProvider:
     context: torch.Tensor | None = None,
     episode_id: torch.Tensor | None = None,
     time_index: torch.Tensor | None = None,
-    reset_truth: LieState | None = None,
+    reset_truth: LieState | Callable[[torch.Tensor], LieState] | None = None,
+    reuse_committed: bool = False,
     heading: torch.Tensor | None = None,
     heading_mask: torch.Tensor | None = None,
     heading_std: float | None = None,
-  ) -> PreparedBelief:
-    """Compute a candidate without mutating the current posterior.
+    xy: torch.Tensor | None = None,
+    xy_mask: torch.Tensor | None = None,
+    xy_std: float | None = None,
+  ) -> PreparedBelief | BeliefState:
+    """Compute a candidate, or return the committed belief on a keyed collection retry.
 
     Real collection runs in inference mode. Local Jacobians still need AD;
     clones made inside inference_mode(False) are ordinary autograd tensors.
@@ -214,9 +297,6 @@ class BeliefProvider:
     # Capture the caller's mode before inference_mode(False) can enable gradients.
     track_grad = self.differentiable and torch.is_grad_enabled()
     with torch.inference_mode(False), torch.set_grad_enabled(track_grad):
-      measurement = self._ordinary(measurement)
-      previous_action = self._ordinary(previous_action)
-      reset_mask = reset_mask.clone()
       batch = measurement.shape[0]
       if measurement.shape != (batch, 64) or previous_action.shape != (batch, 29):
         raise ValueError(
@@ -224,6 +304,8 @@ class BeliefProvider:
         )
       if reset_mask.shape != (batch,) or reset_mask.dtype != torch.bool:
         raise ValueError("reset_mask must be a boolean batch vector")
+      if reset_mask.device != measurement.device:
+        raise ValueError("reset_mask must be on the measurement device")
       if heading is None:
         if heading_mask is not None or heading_std is not None:
           raise ValueError("Heading packets require values, a mask and noise std")
@@ -241,7 +323,22 @@ class BeliefProvider:
           or heading_std <= 0
         ):
           raise ValueError("Invalid heading packet layout or noise std")
-        heading, heading_mask = self._ordinary(heading), heading_mask.clone()
+      if xy is not None or xy_mask is not None or xy_std is not None:
+        if (
+          heading is None
+          or xy is None
+          or xy.shape != (batch, 2)
+          or xy.device != measurement.device
+          or xy.dtype != measurement.dtype
+          or xy_mask is None
+          or xy_mask.shape != (batch,)
+          or xy_mask.dtype != torch.bool
+          or xy_mask.device != measurement.device
+          or xy_std is None
+          or not math.isfinite(xy_std)
+          or xy_std <= 0
+        ):
+          raise ValueError("Invalid planar packet values, mask or position noise")
       if context is None:
         if self.state is None:
           raise ValueError("Initial provider call requires explicit context")
@@ -260,8 +357,6 @@ class BeliefProvider:
       version = self.model_version
       model_write_generation = self.estimator.dynamics.write_generation
       slots = torch.arange(batch, device=measurement.device)
-      reset_ids = reset_mask.nonzero().flatten()
-      live_ids = (~reset_mask).nonzero().flatten() if len(reset_ids) else slots
       if self.state is None or self.state.time_index.shape != (batch,):
         next_episode = slots
         next_time = torch.zeros_like(slots)
@@ -270,21 +365,37 @@ class BeliefProvider:
         next_time = torch.where(reset_mask, 0, self.state.time_index + 1)
       episode_id = next_episode if episode_id is None else episode_id.clone()
       time_index = next_time if time_index is None else time_index.clone()
-      self._check_index(episode_id, batch, measurement.device)
-      self._check_index(time_index, batch, measurement.device)
-      if not torch.equal(time_index, next_time) or not torch.equal(
-        episode_id[live_ids], next_episode[live_ids]
-      ):
-        raise ValueError(
-          "Requested frame does not follow the committed episode/time_index"
+      cached_frame, has_reset = self._classify_frame(
+        episode_id,
+        time_index,
+        reset_mask,
+        context,
+        next_episode,
+        next_time,
+        reuse_committed=reuse_committed,
+      )
+      if cached_frame:
+        assert self.state is not None
+        if (
+          not self.incremental or self.differentiable
+        ) and self.state.model_version != version:
+          raise ValueError("Cached posterior model version changed; rebuild or reset")
+        return self.state.belief
+      measurement = self._ordinary(measurement)
+      previous_action = self._ordinary(previous_action)
+      if heading is not None:
+        assert heading_mask is not None
+        heading, heading_mask = self._ordinary(heading), heading_mask.clone()
+      if xy is not None:
+        assert xy_mask is not None
+        xy, xy_mask = self._ordinary(xy), xy_mask.clone()
+      if has_reset:
+        reset_ids = reset_mask.nonzero().flatten()
+        live_ids = (
+          (~reset_mask).nonzero().flatten() if len(reset_ids) < batch else slots[:0]
         )
-      if (
-        len(reset_ids)
-        and self.state is not None
-        and self.state.episode_id.shape == (batch,)
-      ):
-        if (episode_id[reset_ids] == self.state.episode_id[reset_ids]).any():
-          raise ValueError("Episode reset requires a new episode_id")
+      else:
+        reset_ids, live_ids = slots[:0], slots
       if len(live_ids):
         if self.state is None or self.state.time.shape != (batch,):
           raise ValueError("Non-reset slots require a matching initialized provider")
@@ -293,10 +404,6 @@ class BeliefProvider:
         ):
           raise ValueError(
             "Model/normalization version changed; restore a rebuilt belief"
-          )
-        if not torch.equal(context[live_ids], self.state.context[live_ids]):
-          raise ValueError(
-            "Context changed for live slots; reset or restore explicitly"
           )
 
       head_priors = None
@@ -316,6 +423,8 @@ class BeliefProvider:
           prior = cached[2]
         else:
           if isinstance(self.prior_factory, GaussianStatePrior):
+            if callable(reset_truth):
+              reset_truth = reset_truth(ids)
             if reset_truth is None or reset_truth.position.shape != (ids.numel(), 3):
               raise ValueError(
                 "Truth-based initialization requires the reset rows' full states"
@@ -367,7 +476,25 @@ class BeliefProvider:
           lower = lower.index_copy(0, ids, piece.covariance_sqrt)
         belief = BeliefState(LieState(**fields), covariance_sqrt=lower)
       summary = {"innovation_norm": measurement.new_zeros(batch)}
-      if heading is not None:
+      if xy is not None:
+        assert heading is not None and heading_mask is not None and xy_mask is not None
+        assert xy_std is not None and heading_std is not None
+        ids = (xy_mask | heading_mask).nonzero().flatten()
+        skipped = heading_mask.new_zeros((), dtype=torch.long)
+        if len(ids):
+          corrected, _, yaw_used = self.estimator.correct_planar_kernel(
+            belief.index(ids),
+            xy[ids],
+            heading[ids],
+            xy_mask[ids],
+            heading_mask[ids],
+            measurement.new_tensor([xy_std, xy_std, heading_std]),
+          )
+          belief = belief.index_copy(ids, corrected)
+          skipped = (heading_mask[ids] & ~yaw_used).sum()
+        summary["heading_skipped"] = skipped
+      elif heading is not None:
+        assert heading_mask is not None and heading_std is not None
         skipped = heading_mask.new_zeros((), dtype=torch.long)
         heading_ids = heading_mask.nonzero().flatten()
         if len(heading_ids):
@@ -504,7 +631,8 @@ class BeliefProvider:
   def __call__(self, **kwargs):
     """Convenience single transaction; adapters use prepare/commit instead."""
     candidate = self.prepare(**kwargs)
-    self.commit(candidate)
+    if isinstance(candidate, PreparedBelief):
+      self.commit(candidate)
     return candidate.to_actor_input()
 
   def state_dict(self) -> dict:

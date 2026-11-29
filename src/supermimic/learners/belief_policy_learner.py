@@ -164,7 +164,7 @@ class BeliefActorCriticPolicyLearner:
     parameter = next(actor.parameters())
     self.generators = {}
     streams = ("sampling", "process", "measurement", "critic")
-    if getattr(getattr(wm_env, "estimator_input_config", None), "v8", False):
+    if getattr(wm_env, "estimator_input_config", None) is not None:
       streams += ("gt",)
     for offset, name in enumerate(streams):
       generator = torch.Generator(device=parameter.device)
@@ -299,9 +299,10 @@ class BeliefActorCriticPolicyLearner:
     if self._policy_graph is not None and signature != self._policy_graph_signature:
       self.clear_policy_graph()
     if self._policy_graph is None:
-      for module in (self.actor, self.critic):
-        for parameter in module.parameters():
-          parameter.grad = torch.zeros_like(parameter)
+      for optimizer in (*self.actor_optimizers, *self.critic_optimizers):
+        for group in optimizer.param_groups:
+          for parameter in group["params"]:
+            parameter.grad = torch.zeros_like(parameter)
       self._policy_graph = CapturedPolicyUpdate(
         self._policy_update, self._policy_graph_state, self._policy_graph_stream
       )
@@ -358,7 +359,7 @@ class BeliefActorCriticPolicyLearner:
   @property
   def _noisy_gt(self):
     config = getattr(self.wm_env, "estimator_input_config", None)
-    return config is not None and config.v8 and config.group == "gt"
+    return config is not None and config.group == "gt"
 
   def draw_gt_noise(self, shape):
     parameter = next(self.actor.parameters())

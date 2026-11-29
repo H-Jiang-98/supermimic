@@ -80,7 +80,10 @@ def test_streamed_policy_starts_match_independent_rebuilds_after_wrap(monkeypatc
     history = (
       torch.arange(env.history_length) + len(frames) - env.history_length
     ).clamp_min(0)
-    assert torch.equal(record["sensor_window"], frames["actor_obs"][history])
+    assert torch.equal(
+      record["sensor_window"],
+      torch.cat((frames["actor_obs"], frames["tracking_error"]), -1)[history],
+    )
     assert torch.equal(record["state"], frames["state"][-1])
 
   ordered = env.prepare_policy_starts(episodes, times)

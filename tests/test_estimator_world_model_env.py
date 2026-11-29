@@ -9,17 +9,18 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+from supermimic.belief import BeliefState
 from supermimic.envs.multi_task_world_model_env import MultiTaskWorldModelEnv
 from supermimic.estimator_inputs import (
   EITInputConfig,
   EpisodeAlignment,
   PosteriorInput,
-  RpvState,
   build_actor_features,
 )
-from supermimic.models import Dynamics, MultiEncoderAE
+from supermimic.models import Dynamics
 from supermimic.representations import GenCoordRepresentation
 from supermimic.tasks.task_spec import TaskSpec
+from supermimic.utils.lie_state import LieState
 from tests.conftest import make_mock_buffer, make_mock_command_env
 
 BATCH = 3
@@ -39,10 +40,31 @@ class _MeasurementPosterior:
 
   def __call__(self, *, measurement, previous_action, reset_mask):
     self.calls.append((measurement, previous_action, reset_mask))
-    rotation = torch.eye(3).expand(measurement.shape[0], 3, 3)
-    mean = RpvState(rotation, measurement[:, :3], previous_action[:, :3])
-    diagonal = 0.01 + measurement[:, :9].square() * 0.001
-    return PosteriorInput(mean, torch.diag_embed(diagonal))
+    full = measurement.new_zeros(measurement.shape[0], 71)
+    full[:, :3] = measurement[:, :3]
+    full[:, 3] = 1
+    full[:, 36:39] = previous_action[:, :3]
+    lower = torch.diag_embed(measurement.new_ones(len(measurement), 70) * 0.1)
+    return BeliefState(LieState.from_full(full), covariance_sqrt=lower).to_actor_input()
+
+
+def tracking_actor(env, hidden_dims=(16, 8)):
+  from supermimic.models import TrackingMotionActor
+
+  return TrackingMotionActor(
+    obs_dim=102,
+    action_dim=29,
+    inputs=env.estimator_input_config,
+    task_specs=env.task_specs,
+    slot_mix={"motion": 1.0},
+    latent_dim=8,
+    hidden_dims=hidden_dims,
+    latent_bc_weight=0.0,
+    history_length=HISTORY,
+    film_hidden_dims=(12, 8),
+    action_scale=torch.ones(29),
+    action_offset=torch.zeros(29),
+  )
 
 
 def _batch():
@@ -60,7 +82,7 @@ def _batch():
       "prev_action": history[:, -1, -29:].clone(),
       "sim_ctx": torch.zeros(BATCH, 1),
       "motion_time": torch.tensor([0, 4, 9]),
-      "sensor_window": history,
+      "sensor_window": torch.cat((history, torch.zeros(BATCH, HISTORY, 9)), -1),
       "actor_obs": history[:, -1].clone(),
       "pad_mask": torch.zeros(BATCH, HISTORY, dtype=torch.bool),
       "alignment_rotation": rotation.expand(BATCH, 3, 3).clone(),
@@ -70,7 +92,7 @@ def _batch():
   )
 
 
-def _env(group="C", provider=None, *, mode="train"):
+def _env(group="belief", provider=None, *, mode="train"):
   rep = _RewardRepresentation(29, torch.zeros(29))
   rep.actor_obs_mode = "proprio"
   rep.dt = 0.02
@@ -87,7 +109,7 @@ def _env(group="C", provider=None, *, mode="train"):
   for normalizer in dynamics.normalizers():
     normalizer.eval()
   config = EITInputConfig(group=group, mode=mode)
-  rep.local_control = config.local_control
+  rep.local_control = True
   spec = TaskSpec("motion", config.goal_dim, lambda *args: None)
   env = MultiTaskWorldModelEnv(
     dynamics,
@@ -121,29 +143,19 @@ def test_reset_reuses_actual_measurements_without_sampling_and_matches_shared_bu
     EpisodeAlignment(batch["alignment_rotation"], batch["alignment_translation"]),
   )
   goal, uncertainty = build_actor_features(
-    env.estimator_input_config, None, env._posterior, reference
+    env.estimator_input_config, env._posterior, reference
   )
   torch.testing.assert_close(obs["goal_motion"], goal)
   torch.testing.assert_close(obs["task_uncertainty"], uncertainty)
-  assert obs["goal_motion"].shape == (BATCH, 700)
-  assert obs["task_uncertainty"].shape == (BATCH, 450)
+  assert obs["goal_motion"].shape == (BATCH, 730)
+  assert obs["task_uncertainty"].shape == (BATCH, 74)
 
 
 def test_two_action_steps_keep_causal_history_and_gradients():
   torch.manual_seed(3)
   provider = _MeasurementPosterior()
   env = _env(provider=provider)
-  actor = MultiEncoderAE(
-    93,
-    29,
-    env.task_specs,
-    {"motion": 1.0},
-    32,
-    (24, 12),
-    0.0,
-    HISTORY,
-    uncertainty_dim=450,
-  )
+  actor = tracking_actor(env, (24, 12))
   actor.eval()
   obs0 = env.reset(_batch())
   action0 = actor(obs0)
@@ -153,8 +165,8 @@ def test_two_action_steps_keep_causal_history_and_gradients():
   obs2, reward2, _, _ = env.step(action1)
   assert torch.equal(obs1["history"][:, :-1], obs0["history"][:, 1:])
   assert torch.equal(obs2["history"][:, :-1], obs1["history"][:, 1:])
-  assert torch.equal(obs1["history"][:, -1, -29:], action0)
-  assert torch.equal(obs2["history"][:, -1, -29:], action1)
+  assert torch.equal(obs1["history"][:, -1, 64:93], action0)
+  assert torch.equal(obs2["history"][:, -1, 64:93], action1)
   assert len(provider.calls) == 3
   assert not provider.calls[1][2].any()
   assert torch.equal(provider.calls[1][0], obs1["history"][:, -1, :64])
@@ -168,7 +180,7 @@ def test_two_action_steps_keep_causal_history_and_gradients():
   assert all(p.grad is None or torch.isfinite(p.grad).all() for p in actor.parameters())
 
 
-@pytest.mark.parametrize("group", ["B", "C"])
+@pytest.mark.parametrize("group", ["mean", "belief"])
 def test_estimated_actor_is_independent_of_latent_truth(group):
   env = _env(group=group, provider=_MeasurementPosterior())
   batch = _batch()
@@ -179,15 +191,15 @@ def test_estimated_actor_is_independent_of_latent_truth(group):
   second = env.reset(changed)
   torch.testing.assert_close(first["goal_motion"], second["goal_motion"])
   assert torch.equal(first["history"], second["history"])
-  if group == "C":
+  if group == "belief":
     torch.testing.assert_close(first["task_uncertainty"], second["task_uncertainty"])
   else:
-    assert "task_uncertainty" not in first.keys()
+    assert torch.count_nonzero(first["task_uncertainty"][:, :45]) == 0
   assert not torch.equal(first["critic"], second["critic"])
 
 
 def test_required_posterior_is_not_silently_replaced_or_reused():
-  env = _env(group="B")
+  env = _env(group="mean")
   with pytest.raises(ValueError, match="[Pp]osterior"):
     env.reset(_batch())
   posterior = _MeasurementPosterior()(
@@ -203,11 +215,11 @@ def test_required_posterior_is_not_silently_replaced_or_reused():
 @pytest.mark.parametrize(
   "group,mode,invalid",
   [
-    ("A", "eval", "missing"),
-    ("B", "train", "missing"),
-    ("C", "train", "missing"),
-    ("C", "train", "missing_covariance"),
-    ("C", "train", "negative_covariance"),
+    ("gt", "eval", "missing"),
+    ("mean", "train", "missing"),
+    ("belief", "train", "missing"),
+    ("belief", "train", "missing_covariance"),
+    ("belief", "train", "missing_state"),
   ],
 )
 def test_failed_step_preserves_rollout_and_retry_advances_once(group, mode, invalid):
@@ -225,9 +237,9 @@ def test_failed_step_preserves_rollout_and_retry_advances_once(group, mode, inva
   before_rng = torch.random.get_rng_state()
   bad = None
   if invalid == "missing_covariance":
-    bad = PosteriorInput(good.mean)
-  elif invalid == "negative_covariance":
-    bad = PosteriorInput(good.mean, -torch.eye(9).expand(BATCH, 9, 9))
+    bad = PosteriorInput(good.state)
+  elif invalid == "missing_state":
+    bad = None
   actions = torch.zeros(BATCH, 29, requires_grad=True)
   with pytest.raises(ValueError):
     env.step(actions, posterior=bad)
@@ -255,7 +267,7 @@ def test_failed_step_preserves_rollout_and_retry_advances_once(group, mode, inva
 
 def test_invalid_provider_output_does_not_commit_next_state():
   provider = _MeasurementPosterior()
-  env = _env(group="C", provider=provider)
+  env = _env(group="belief", provider=provider)
   before = env.reset(_batch()).clone()
   aux, rep, times = env.aux_state, env.rep_state, env.motion_times
   good = env._posterior
@@ -286,7 +298,7 @@ def test_failed_reset_preserves_last_valid_rollout(monkeypatch):
   changed = _batch()
   changed["state"][:, :3] += 50.0
   with pytest.raises(ValueError, match="covariance"):
-    env.reset(changed, posterior=PosteriorInput(good.mean))
+    env.reset(changed, posterior=PosteriorInput(good.state))
   assert torch.equal(torch.random.get_rng_state(), rng)
   assert env.aux_state is aux and env.rep_state is rep and env.motion_times is times
   assert env.reference_alignment is alignment and env._posterior is good
@@ -295,16 +307,16 @@ def test_failed_reset_preserves_last_valid_rollout(monkeypatch):
 
 
 def test_a_uses_truth_in_training_and_requires_estimate_in_evaluation():
-  env = _env(group="A")
+  env = _env(group="gt")
   obs = env.reset(_batch())
-  assert "task_uncertainty" not in obs.keys()
+  assert torch.count_nonzero(obs["task_uncertainty"][:, :45]) == 0
   env.estimator_input_config = replace(env.estimator_input_config, mode="eval")
   with pytest.raises(ValueError, match="[Pp]osterior"):
     env.reset(_batch())
 
 
 def test_alignment_is_required_and_remains_fixed_across_steps():
-  env = _env(group="A")
+  env = _env(group="gt")
   batch = _batch()
   with pytest.raises(ValueError, match="alignment"):
     env.reset(batch.exclude("alignment_rotation"))
@@ -319,7 +331,7 @@ def test_alignment_is_required_and_remains_fixed_across_steps():
 
 
 def test_replay_action_contract_detects_misaligned_current_frame():
-  env = _env(group="A")
+  env = _env(group="gt")
   batch = _batch()
   batch["prev_action"] = torch.zeros(BATCH, 29)
   with pytest.raises(ValueError, match="prev_action"):
@@ -341,5 +353,5 @@ def test_imagined_dynamics_measurement_and_provider_use_limited_action():
   torch.testing.assert_close(env.aux_state, expected_aux)
   torch.testing.assert_close(env.rep_state, expected_rep)
   assert torch.equal(env.last_actions, executed)
-  assert torch.equal(obs["history"][:, -1, -29:], executed)
+  assert torch.equal(obs["history"][:, -1, 64:93], executed)
   assert torch.equal(provider.calls[-1][1], executed)

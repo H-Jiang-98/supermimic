@@ -1,4 +1,4 @@
-"""Reference-heading motion goals and local posterior coordinates for EIT v7."""
+"""Reference-heading motion goals and tracking error geometry for EIT."""
 
 from dataclasses import dataclass
 
@@ -14,8 +14,6 @@ from supermimic.utils.lie_state import (
 
 OFFSETS = (1, 5, 10, 15, 20, 25, 30, 35, 40, 45)
 GOAL_DIM = 730
-LOCAL_DIM = 68
-VECH_DIM = 2346
 
 
 def local_state(state: LieState):
@@ -43,13 +41,6 @@ def projected_factor(mean, lower):
     ),
     -2,
   )
-
-
-def local_covariance_features(mean, lower):
-  factor = projected_factor(mean, lower)
-  covariance = factor @ factor.mT
-  rows, cols = torch.tril_indices(LOCAL_DIM, LOCAL_DIM, device=lower.device)
-  return covariance[..., rows, cols]
 
 
 def heading(rotation):

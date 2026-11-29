@@ -1,0 +1,153 @@
+{
+  "protocol": "eit_v8_heading_tracking_v1",
+  "checkpoints": {
+    "belief": {
+      "sha256": "8f7b05e8d1b516e7c1b084e62b5732892b558e229121aedca734eff38e7569ae",
+      "training_seed": 2027,
+      "collected_steps": 30001,
+      "lambda_nll": 0.0,
+      "initialization_digest": "c1cab7d34669dbcbfb64ec2ab08802da4539cb8e4fcc96e388348fc173dbc55c"
+    },
+    "lambda01": {
+      "sha256": "15adf3afaaa520580cffcd53d8cf61b3377c2975d8f8b31cdca221a44ef12469",
+      "training_seed": 2027,
+      "collected_steps": 30000,
+      "lambda_nll": 0.1,
+      "initialization_digest": "e23f431a2cf2c3179ba46bfa15c72d0addf8ef6b2b6335172eae008e8687f018"
+    },
+    "lambda02": {
+      "sha256": "7cb2adc10be7452fc7de5964e1ac538d69bec994895192b73ab4e3dd666a1197",
+      "training_seed": 2027,
+      "collected_steps": 30000,
+      "lambda_nll": 0.2,
+      "initialization_digest": "e23f431a2cf2c3179ba46bfa15c72d0addf8ef6b2b6335172eae008e8687f018"
+    },
+    "lambda05": {
+      "sha256": "e51528873e97b730043f49d1109f534a50172dafe5a3cefb7d6cc3787a979ece",
+      "training_seed": 2027,
+      "collected_steps": 30000,
+      "lambda_nll": 0.5,
+      "initialization_digest": "e23f431a2cf2c3179ba46bfa15c72d0addf8ef6b2b6335172eae008e8687f018"
+    },
+    "lambda1": {
+      "sha256": "5091fead6772f325fbfe9152a1d77bca4d1409959b8638791261dec4669df6ec",
+      "training_seed": 2027,
+      "collected_steps": 30000,
+      "lambda_nll": 1.0,
+      "initialization_digest": "e23f431a2cf2c3179ba46bfa15c72d0addf8ef6b2b6335172eae008e8687f018"
+    }
+  },
+  "motions": [
+    {
+      "name": "fallAndGetUp1_subject1.npz",
+      "sha256": "c983723a036540e688e2981bc49cf624e367bd240be2dff2b81fca9690c1fabd",
+      "steps": 32
+    },
+    {
+      "name": "walk1_subject1.npz",
+      "sha256": "bdbd3200585aa661f5c8a76744241e342ea0d6401b8d8159495b6c64dc0c0ab7",
+      "steps": 32
+    }
+  ],
+  "seeds": [
+    2718
+  ],
+  "routes": {
+    "Belief \u03bb=0": [
+      "belief",
+      "belief"
+    ],
+    "Belief \u03bb=0.1": [
+      "lambda01",
+      "lambda01"
+    ],
+    "Belief \u03bb=0.2": [
+      "lambda02",
+      "lambda02"
+    ],
+    "Belief \u03bb=0.5": [
+      "lambda05",
+      "lambda05"
+    ],
+    "Belief \u03bb=1": [
+      "lambda1",
+      "lambda1"
+    ]
+  },
+  "columns": [
+    "mpjpe_cm",
+    "height_cm",
+    "roll_deg",
+    "pitch_deg",
+    "body_velocity_m_s",
+    "root_position_cm",
+    "tracking_reward"
+  ],
+  "friction": 0.75,
+  "com_offset": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "encoder_bias": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "bootstrap_seed": 2718,
+  "bootstrap_samples": 2000,
+  "frequencies": [
+    0,
+    0.5,
+    2,
+    5
+  ],
+  "pilot": true,
+  "kappa_b": 1,
+  "kappa_o": 1,
+  "initial_prior": {
+    "std": [
+      0.03,
+      0.03,
+      0.2,
+      0.12,
+      0.006,
+      0.3
+    ]
+  },
+  "measurement_noise": {
+    "gravity_std": 0.016666666666666666,
+    "angular_velocity_std": 0.06666666666666667,
+    "joint_position_std": 0.0033333333333333335,
+    "joint_velocity_std": 0.16666666666666666
+  },
+  "heading_std": 0.05,
+  "root_posterior": "rpv9-heading-v1",
+  "identity": "582fc8fceabe85e2cc203da5a268a9899ba9e3cb9809509ae73c5012c77e9a32"
+}

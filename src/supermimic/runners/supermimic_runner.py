@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from copy import copy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
@@ -20,7 +21,7 @@ from rsl_rl.models import MLPModel
 from tensordict import TensorDict
 
 from supermimic.belief import GaussianStatePrior
-from supermimic.belief_provider import BeliefProvider
+from supermimic.belief_provider import BeliefProvider, PreparedBelief
 from supermimic.eit_methods import EstimatorGroup
 from supermimic.envs.motion_tracking_env import MotionTrackingEnv
 from supermimic.envs.multi_task_world_model_env import MultiTaskWorldModelEnv
@@ -31,6 +32,7 @@ from supermimic.estimator_inputs import (
   PosteriorInput,
   PosteriorProvider,
   build_actor_features,
+  v8_tracking_frame,
 )
 from supermimic.learners.policy_learner import (
   ActorCriticPolicyLearner,
@@ -64,6 +66,27 @@ from supermimic.utils.lie_state import LieState
 from supermimic.utils.logger import Logger
 from supermimic.utils.validation import validate_state_dict
 from supermimic.utils.wandb_artifacts import download_model_dir, log_model_artifact
+
+
+@lru_cache(maxsize=16)
+def _matching_joint_calibration(
+  estimator_pos, representation_pos, estimator_version, representation_version
+):
+  # The tensor identities and their write versions invalidate this result when
+  # either the installed calibration or its contents change.
+  return estimator_pos.equal(representation_pos)
+
+
+def _collection_joints_match(estimator_pos, representation_pos):
+  if estimator_pos.is_inference() or representation_pos.is_inference():
+    # Inference tensors do not track writes.
+    return estimator_pos.equal(representation_pos)
+  return _matching_joint_calibration(
+    estimator_pos,
+    representation_pos,
+    estimator_pos._version,
+    representation_pos._version,
+  )
 
 
 @dataclass
@@ -105,6 +128,8 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
   heading_dropout_probability: float = 0.25
   heading_rate_hz: tuple[float, float] = (0.5, 5.0)
   heading_std: float = 0.05
+  xy_std: float = 0.05
+
   initial_prior: GaussianStatePrior = field(default_factory=GaussianStatePrior)
   mean: MeanFitCfg = field(default_factory=MeanFitCfg)
   cov: CovarianceFitCfg = field(default_factory=CovarianceFitCfg)
@@ -134,8 +159,14 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
   ('return' drives mjlab's 'external' mode)."""
   return_sampler: ReturnSamplerCfg = field(default_factory=ReturnSamplerCfg)
 
+  @property
+  def external_std(self):
+    if self.estimator_inputs and self.estimator_inputs.policy_version == "v9":
+      return (self.xy_std, self.xy_std, self.heading_std)
+    return self.heading_std
+
   @classmethod
-  def for_estimator_inputs(cls, group: EstimatorGroup = "A", **kwargs):
+  def for_estimator_inputs(cls, group: EstimatorGroup = "mean", **kwargs):
     inputs = kwargs.pop("estimator_inputs", EITInputConfig(group=group))
     return cls(
       estimator_inputs=inputs,
@@ -155,8 +186,10 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
       not math.isfinite(self.heading_dropout_probability)
       or not 0 <= self.heading_dropout_probability <= 1
       or len(self.heading_rate_hz) != 2
-      or any(not math.isfinite(v) or v <= 0 for v in self.heading_rate_hz)
+      or any(not 0 <= v <= 50 for v in self.heading_rate_hz)
       or self.heading_rate_hz[0] > self.heading_rate_hz[1]
+      or not math.isfinite(self.xy_std)
+      or self.xy_std <= 0
       or not math.isfinite(self.heading_std)
       or self.heading_std <= 0
     ):
@@ -166,19 +199,15 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
         raise ValueError("Stochastic dynamics require the estimator input path")
       return
     if self.representation != "gencoord" or self.actor_obs != "proprio":
-      raise ValueError(
-        "Estimator input v1 requires G1 GenCoord and actor_obs='proprio'"
-      )
+      raise ValueError("EIT tracking requires G1 GenCoord and actor_obs='proprio'")
     if self.history_length != inputs.history_length:
       raise ValueError("runner and estimator_inputs history_length must agree")
     if self.slot_mix.get("motion") != 1.0 or any(
       value != 0.0 for name, value in self.slot_mix.items() if name != "motion"
     ):
-      raise ValueError("Estimator input v1 supports only the motion task")
+      raise ValueError("EIT tracking supports only the motion task")
     if self.cuda_graphs:
-      raise ValueError(
-        "Estimator input v1 does not support explicit learner CUDA graphs"
-      )
+      raise ValueError("EIT tracking does not support explicit learner CUDA graphs")
 
 
 @dataclass
@@ -330,9 +359,9 @@ def build_world_model(cfg: BaseRunnerCfg, env, device: str) -> WorldModel:
   representation.bind(env.unwrapped, sim_context)
   if inputs is not None:
     if num_actions != 29 or abs(env.unwrapped.step_dt - 0.02) > 1e-8:
-      raise ValueError("Estimator input v1 requires 29 actions at 50 Hz")
+      raise ValueError("EIT tracking requires 29 actions at 50 Hz")
     representation.configure_estimator_measurement(inputs.measurement_noise)
-    representation.local_control = inputs.local_control
+    representation.local_control = True
     num_goals = inputs.goal_dim
 
   print(
@@ -373,30 +402,26 @@ def build_actor(
   if inputs is not None and (
     wm.num_actions != 29 or representation.proprio_obs_dim(wm.num_actions) != 93
   ):
-    raise ValueError("Estimator input v1 requires the G1 93-dimensional sensor layout")
+    raise ValueError("EIT tracking requires the G1 93-dimensional sensor layout")
   obs_dim = (
     representation.rep_state_dim
     if cfg.actor_obs == "rep_state"
     else representation.proprio_obs_dim(wm.num_actions)
   )
-  local = inputs is not None and inputs.local_control
   options: dict[str, Any]
-  if local and inputs is not None:
-    from supermimic.models import LocalMotionActor, TrackingMotionActor
+  if inputs is not None:
+    from supermimic.models import TrackingMotionActor
 
-    actor_type = TrackingMotionActor if inputs.v8 else LocalMotionActor
+    actor_type = TrackingMotionActor
     obs_dim = inputs.actor_frame_dim
     options = dict(
       inputs=inputs,
-      context_dim=wm.dynamics.sim_ctx_dim,
       action_scale=wm.dynamics.action_scale,
       action_offset=wm.dynamics.action_offset,
     )
   else:
     actor_type = MultiEncoderAE
-    options = dict(
-      uncertainty_dim=450 if inputs is not None and inputs.uses_uncertainty else 0
-    )
+    options = {}
   return actor_type(
     obs_dim=obs_dim,
     action_dim=wm.num_actions,
@@ -422,11 +447,7 @@ def actor_checkpoint(actor: MultiEncoderAE, cfg: SuperMimicRunnerCfg) -> dict:
     return actor.state_dict()
   return {
     "input_config": cfg.estimator_inputs.to_dict(),
-    **(
-      {"observation_layout": cfg.estimator_inputs.observation_layout}
-      if cfg.estimator_inputs.v8
-      else {}
-    ),
+    "observation_layout": cfg.estimator_inputs.observation_layout,
     "actor": actor.state_dict(),
     "architecture": {
       "hidden_dims": list(cfg.actor_hidden_dims),
@@ -460,7 +481,7 @@ def load_actor_checkpoint(
     saved = replace(saved, mode="eval")
   if saved != inputs:
     raise ValueError("Actor input configuration mismatch (including group/mode/noise)")
-  if inputs.v8 and checkpoint.get("observation_layout") != inputs.observation_layout:
+  if checkpoint.get("observation_layout") != inputs.observation_layout:
     raise ValueError("Actor observation layout mismatch")
   expected = {
     "hidden_dims": list(cfg.actor_hidden_dims),
@@ -470,7 +491,7 @@ def load_actor_checkpoint(
   if checkpoint.get("architecture") != expected:
     raise ValueError("Actor architecture mismatch")
   validate_state_dict(actor, checkpoint["actor"], "Actor")
-  if inputs.local_control and any(
+  if any(
     not torch.equal(checkpoint["actor"][key], getattr(actor, key))
     for key in ("action_offset", "action_scale")
   ):
@@ -592,7 +613,7 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
 
   def _init_common(self) -> None:
     inputs = getattr(self.cfg, "estimator_inputs", None)
-    if inputs is not None and inputs.v8:
+    if inputs is not None:
       from supermimic.collection_observations import CollectionObservations
 
       self.collection_observations = CollectionObservations(
@@ -803,10 +824,12 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
     if estimator_inputs is not None:
       schema["alignment_rotation"] = FieldSpec((3, 3))
       schema["alignment_translation"] = FieldSpec(3)
-      if estimator_inputs.v8:
-        schema["tracking_error"] = FieldSpec(9)
-        schema["heading"] = FieldSpec()
-        schema["heading_valid"] = FieldSpec(dtype=torch.bool)
+      schema["tracking_error"] = FieldSpec(9)
+      if estimator_inputs.policy_version == "v9":
+        schema["xy"] = FieldSpec(2)
+        schema["xy_valid"] = FieldSpec(dtype=torch.bool)
+      schema["heading"] = FieldSpec()
+      schema["heading_valid"] = FieldSpec(dtype=torch.bool)
     return schema
 
   def _init_policy(self) -> None:
@@ -1108,6 +1131,8 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       estimator_input_config=self.cfg.estimator_inputs,
       posterior_provider=self.imagined_posterior_provider,
     )
+    if self.cfg.estimator_inputs is not None:
+      self.wm_env.external_std = self.cfg.external_std
     if torch.cuda.is_available() and self.cfg.estimator_inputs is None:
       self.wm_env.step = torch.compile(self.wm_env.step)
       self.wm_env.reset = torch.compile(self.wm_env.reset)
@@ -1179,26 +1204,20 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         raise RuntimeError("Seed the measurement history after reset before collection")
       sensor = self._sim_history[:, -1]
       candidate = None
-      heading = heading_mask = None
-      heading_std = None
-      truth = LieState.from_rep(aux_state, rep_state) if inputs.v8 else None
-      if inputs.v8:
-        assert truth is not None
-        if self._v8_packet is None:
-          self._v8_packet = self.collection_observations.packet(
-            truth, self._measurement_reset, self._time_index, self._representation.dt
-          )
-        heading, heading_mask = self._v8_packet
-        heading_std = self.cfg.heading_std
-        if not inputs.uses_posterior and self._v8_gt_noise is None:
-          self._v8_gt_noise = self.collection_observations.gt_noise(truth.position)
+      truth = LieState.from_rep(aux_state, rep_state)
+      if self._v8_packet is None:
+        self._v8_packet = self.collection_observations.packet(
+          truth, self._measurement_reset, self._time_index, self._representation.dt
+        )
+      if not inputs.uses_posterior and self._v8_gt_noise is None:
+        self._v8_gt_noise = self.collection_observations.gt_noise(truth.position)
       if isinstance(self.posterior_provider, BeliefProvider):
         provider = self.posterior_provider
         estimator = provider.estimator
         if (
           estimator.dynamics is not self._dynamics
           or estimator.measurement_config != inputs.measurement_noise
-          or not torch.equal(
+          or not _collection_joints_match(
             estimator.default_joint_pos, self._representation._default_joint_pos
           )
           or provider.differentiable
@@ -1208,26 +1227,22 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
           )
         if posterior is not None:
           raise ValueError("A live belief provider requires a keyed posterior")
-        current = provider.lookup(self._episode_id, self._time_index, sim_ctx)
-        if current is None:
-          reset = self._measurement_reset
-          candidate = provider.prepare(
-            heading=heading,
-            heading_mask=heading_mask,
-            heading_std=heading_std,
-            measurement=sensor[..., :64],
-            previous_action=sensor[..., 64:],
-            reset_mask=self._measurement_reset,
-            context=sim_ctx,
-            episode_id=self._episode_id,
-            time_index=self._time_index,
-            reset_truth=(
-              LieState.from_rep(aux_state[reset], rep_state[reset])
-              if isinstance(provider.prior_factory, GaussianStatePrior) and reset.any()
-              else None
-            ),
-          )
+        prepared = provider.prepare(
+          reuse_committed=True,
+          **self.collection_observations.filter_inputs(self._v8_packet),
+          measurement=sensor[..., :64],
+          previous_action=sensor[..., 64:],
+          reset_mask=self._measurement_reset,
+          context=sim_ctx,
+          episode_id=self._episode_id,
+          time_index=self._time_index,
+          reset_truth=lambda ids: LieState.from_rep(aux_state[ids], rep_state[ids]),
+        )
+        if isinstance(prepared, PreparedBelief):
+          candidate = prepared
           current = candidate.state.belief
+        else:
+          current = prepared
         posterior = None if inputs.unfiltered_policy else current.to_actor_input()
       else:
         # Only legacy injection lacks a keyed provider; consume it once per frame.
@@ -1246,46 +1261,32 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       reference = self._representation.reference_window(
         self.motion, motion_times, alignment
       )
-      goal, uncertainty = build_actor_features(
-        inputs,
-        LieState.from_rep(aux_state, rep_state)
-        if inputs.group == "gt"
-        else self._representation.true_rpv(aux_state, rep_state),
-        posterior,
-        reference,
-        sim_ctx,
+      goal, uncertainty = build_actor_features(inputs, posterior, reference)
+      frame = v8_tracking_frame(
+        sensor, truth, posterior, reference, inputs, self._v8_gt_noise
       )
-      history = self._sim_history
-      if inputs.v8:
-        from supermimic.estimator_inputs import v8_tracking_frame
-
-        if not self._posterior_ready:
-          frame = v8_tracking_frame(
-            sensor, truth, posterior, reference, inputs, self._v8_gt_noise
-          )
-          shifted = (
-            frame[:, None].expand(-1, inputs.history_length, -1)
-            if self._v8_history is None
-            else torch.cat((self._v8_history[:, 1:], frame[:, None]), 1)
-          )
-          history = torch.where(
-            self._measurement_reset[:, None, None], frame[:, None], shifted
-          )
-        else:
-          assert self._v8_history is not None
-          history = self._v8_history
+      if self._v8_history is None:
+        history = frame[:, None].expand(-1, inputs.history_length, -1)
+      else:
+        # A restored posterior or reference scrub can change the current frame.
+        past = (
+          self._v8_history[:, :-1] if self._posterior_ready else self._v8_history[:, 1:]
+        )
+        history = torch.where(
+          self._measurement_reset[:, None, None],
+          frame[:, None],
+          torch.cat((past, frame[:, None]), 1),
+        )
       actor_td = build_actor_obs_td(
         {"motion": goal}, history, task_uncertainty=uncertainty
       )
       if candidate is not None:
         self.posterior_provider.commit(candidate)
-        if inputs.v8:
-          self.collection_observations.heading_skips[1].add_(
-            candidate.diagnostics["heading_skipped"]
-          )
+        self.collection_observations.heading_skips[1].add_(
+          candidate.diagnostics["heading_skipped"]
+        )
       self._posterior_ready = True
-      if inputs.v8:
-        self._v8_history = history
+      self._v8_history = history
       return actor_td
     proprio = self.cfg.actor_obs == "proprio"
     sensor = self._representation.compute_actor_sensor(
@@ -1373,12 +1374,14 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         else sim_actor_obs
       )
     if self.cfg.estimator_inputs is not None:
-      if self.cfg.estimator_inputs.v8 and self.replay_mode == "full":
+      if self.replay_mode == "full":
         extra_fields.update(
           tracking_error=actor_td["history"][:, -1, 93:],
           heading=self._v8_packet[0],
           heading_valid=self._v8_packet[1],
         )
+        if len(self._v8_packet) == 4:
+          extra_fields.update(xy=self._v8_packet[2], xy_valid=self._v8_packet[3])
       if self.replay_mode == "full":
         alignment = self.motion_cmd.reference_alignment
         extra_fields["alignment_rotation"] = alignment.rotation
