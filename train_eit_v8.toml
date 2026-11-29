@@ -3,7 +3,7 @@ environment_root = "/mnt/cpfs/zbl-cpfs-new/USERS/leojiang/supermimic_ws" # 使�
 dataset_root = "/mnt/cpfs/zbl-cpfs-new/dataset/leojiang/supermimic_ws"
 motion_file = "motions/*.npz" # 相对 dataset_root；支持单个 NPZ 或 glob。
 checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
-experiment = "eit_v8_Lafan_h32_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
+experiment = "eit_v8_Lafan_h32_2048envs_belief_NLLsweep_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
 
 [training]
 policy_version = "v8"
@@ -33,7 +33,7 @@ mean_window_frames = 8
 cov_lr = 2e-4
 cov_num_windows = 1024
 cov_horizon = 16 # 每窗的转移数，读取 H + 1 帧。
-cov_microbatch_size = 512 # 每次反传的窗口数，所有窗口共用一次 Adam 更新。
+cov_microbatch_size = 1024 # 每次反传的窗口数，所有窗口共用一次 Adam 更新。
 cov_batch_size = 8192 # 旧单步模式批大小，也限制 λ=0 的单步计算分块。
 # cov_pair_budget = 143360 # 省略时按 mean_updates × mean_batch_size × (mean_window_frames − 1) 推导
 
@@ -56,7 +56,7 @@ film_hidden_dims = [256, 128] # FiLM MLP 隐藏层；列表长度控制深度，
 # 三组使用相同 FiLM 形状；仅 belief 启用并训练，GT/mean 旁路。
 # 输出层保持零初始化；学习率沿用 policy_lr。
 critic_hidden_dims = [256, 128]
-jacobian_batch_chunk_size = 512
+jacobian_batch_chunk_size = 1024
 
 # 仅划分 world model fitting 的训练/在线验证数据；policy 使用所有有效后验起点。
 # 验证与训练均从有效窗口/相邻转移对中均匀、有放回抽样。
@@ -83,30 +83,30 @@ joint_position = 0.006
 joint_velocity = 0.30
 
 [methods.gt]
-gpus = [4]
+gpus = [0]
 seeds = [2027]
 residual_actor = true
 
 [[methods.mean]]
-gpus = [0]
-seeds = [2027]
-residual_actor = true
-lambda_NLL = 0
-
-#[[methods.mean]]
-#gpus = [0]
-#seeds = [2027]
-#residual_actor = true
-#lambda_NLL = 1
-
-[[methods.belief]]
 gpus = [1]
 seeds = [2027]
 residual_actor = true
 lambda_NLL = 0
 
-[[methods.belief]]
+[[methods.mean]]
 gpus = [2]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 1
+
+[[methods.belief]]
+gpus = [3]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 0
+
+[[methods.belief]]
+gpus = [4]
 seeds = [2027]
 residual_actor = true
 lambda_NLL = 1
