@@ -68,6 +68,8 @@ def freeze(cfg):
   if len({v["collected_steps"] for v in checkpoints.values()}) != 1:
     raise ValueError("A/B/C checkpoint training budgets differ")
   if local:
+    from supermimic.learners.belief_policy_learner import saved_policy_config
+
     paired = {
       (
         s["training_seed"],
@@ -75,7 +77,7 @@ def freeze(cfg):
         s["num_envs"],
         s["collected_frames"],
         s["runner_config"]["replay_ratio"],
-        digest(s["policy_config"]),
+        digest(saved_policy_config(s["policy_config"])),
       )
       for s in saved.values()
     }

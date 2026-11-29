@@ -16,6 +16,37 @@ from supermimic.validation.report import aggregate
 from supermimic.validation.runtime import PairedSensors, make_env_config
 
 
+def test_pair_checkpoints_with_implicit_and_explicit_policy_jacobian_grad(tmp_path):
+  from supermimic.scripts.check_estimator import stationary_motion
+  from supermimic.validation.study import freeze
+  from tests.test_estimator_eit_training import training
+
+  motion = tmp_path / "motion.npz"
+  stationary_motion(motion)
+  cfg = StudyConfig(
+    methods=["mean-direct", "belief-direct"],
+    checkpoint_root=str(tmp_path),
+    motion_files=[str(motion)],
+    num_domain_contexts=1,
+  )
+  for method in cfg.methods:
+    group = method.split("-")[0]
+    state = training(group=group).state_dict()
+    if group == "mean":
+      del state["policy_config"]["policy_transition_jacobian_grad"]
+      del state["policy"]["config"]["policy_transition_jacobian_grad"]
+    directory = tmp_path / method
+    directory.mkdir()
+    torch.save(state, directory / "training.pt")
+  _, saved = freeze(cfg)
+  belief = saved["belief-direct"]
+  belief["policy_config"]["policy_transition_jacobian_grad"] = False
+  belief["policy"]["config"]["policy_transition_jacobian_grad"] = False
+  torch.save(belief, tmp_path / "belief-direct" / "training.pt")
+  with pytest.raises(ValueError, match="requires paired"):
+    freeze(cfg)
+
+
 def state(batch=1):
   full = torch.zeros(batch, 71)
   full[:, 3] = 1
