@@ -27,6 +27,33 @@ def config():
   }
 
 
+@pytest.mark.parametrize("absolute", [False, True])
+def test_reuse_initialization(config, tmp_path, absolute):
+  root = tmp_path / "ckpt"
+  source = root / "previous" / "init"
+  source.mkdir(parents=True)
+  seeds = [9, 2] if not absolute else [9]
+  for seed in seeds:
+    (source / f"seed{seed}.pt").touch()
+  config["paths"]["initialization_file"] = (
+    str(source / "seed9.pt") if absolute else "previous/init/seed{seed}.pt"
+  )
+  for method in config["methods"].values():
+    method["seeds"] = seeds
+  _, _, (prepare, train) = plan(config, tmp_path)
+  assert not prepare
+  for cmds in train.values():
+    for cmd in cmds:
+      seed = cmd[cmd.index("--seed") + 1]
+      assert Path(cmd[cmd.index("--initialization") + 1]) == source / f"seed{seed}.pt"
+      assert (
+        Path(cmd[cmd.index("--output") + 1]).parent == root / "walk" / f"seed{seed}"
+      )
+  (source / "seed9.pt").unlink()
+  with pytest.raises(ValueError, match="Missing paths.initialization_file for seed 9"):
+    plan(config, tmp_path)
+
+
 def test_env_setup_can_replace_positional_arguments(tmp_path):
   (tmp_path / "env.sh").write_text(
     "set -- major minor\n"

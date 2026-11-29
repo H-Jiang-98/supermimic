@@ -3,6 +3,9 @@ environment_root = "/mnt/cpfs/zbl-cpfs-new/USERS/leojiang/supermimic_ws" # 使�
 dataset_root = "/mnt/cpfs/zbl-cpfs-new/dataset/leojiang/supermimic_ws"
 motion_file = "motions/*.npz" # 相对 dataset_root；支持单个 NPZ 或 glob。
 checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
+# 留空时按原流程准备初始化。可填绝对路径或相对 checkpoint_root 的路径，多 seed 用 {seed}。
+# 例如 "eit_v8_Lafan_h32_2048envs_belief_NLLsweep_stride1_30k/init/seed{seed}.pt"
+initialization_file = ""
 experiment = "eit_v8_Lafan_h32_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
 
 [training]

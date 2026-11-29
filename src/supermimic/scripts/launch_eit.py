@@ -23,6 +23,7 @@ class Paths:
   dataset_root: str
   experiment: str
   motion_file: str
+  initialization_file: str = ""
 
 
 def _child(root: Path, relative: str) -> Path:
@@ -101,7 +102,13 @@ def _mujoco_args(env: dict) -> list[str]:
 
 def resolve_paths(settings: dict, base: Path):
   paths = Paths(**settings)
-  if not all(isinstance(v, str) and v.strip() for v in settings.values()):
+  if not isinstance(paths.initialization_file, str):
+    raise ValueError("paths.initialization_file must be a string")
+  if not all(
+    isinstance(v, str) and v.strip()
+    for k, v in settings.items()
+    if k != "initialization_file"
+  ):
     raise ValueError("[paths] values must be nonempty strings")
   environment = base / Path(paths.environment_root).expanduser()
   output = _child(base / Path(paths.checkpoint_root).expanduser(), paths.experiment)
@@ -153,6 +160,8 @@ def plan(config: dict, base: Path):
   } or not all(isinstance(table, dict) for table in config.values()):
     raise ValueError("Expected [paths], [training] and [methods] tables")
   environment, motion, output = resolve_paths(config["paths"], base)
+  init_template = config["paths"].get("initialization_file", "")
+  checkpoint_root = base / Path(config["paths"]["checkpoint_root"]).expanduser()
   common = worker_command(config, environment, motion)
   methods = config["methods"]
   if not methods or set(methods) - set(LOCAL_METHODS):
@@ -202,11 +211,20 @@ def plan(config: dict, base: Path):
     seeds = _indices(method["seeds"], f"methods.{group}.seeds")
     for i, seed in enumerate(seeds):
       gpu = gpus[i % len(gpus)]
-      init = output / "init" / f"seed{seed}.pt"
+      if init_template:
+        init = (
+          checkpoint_root
+          / Path(init_template.replace("{seed}", str(seed))).expanduser()
+        )
+        if not init.is_file():
+          raise ValueError(f"Missing paths.initialization_file for seed {seed}: {init}")
+      else:
+        init = output / "init" / f"seed{seed}.pt"
       args = [*common, "--seed", str(seed), "--initialization", str(init)]
-      seed_jobs.setdefault(seed, (gpu, args))
-      if group in BASELINES:
-        baseline_for_seed.setdefault(seed, group)
+      if not init_template:
+        seed_jobs.setdefault(seed, (gpu, args))
+        if group in BASELINES:
+          baseline_for_seed.setdefault(seed, group)
       for residual in residuals:
         variant = f"{group}-{'residual' if residual else 'direct'}"
         variant += suffix

@@ -452,7 +452,9 @@ def main():
     if not args.resume:
       assert initialization is not None
       expected = {}
-      if args.prepare_initialization or not initialization.exists():
+      if args.prepare_initialization or (
+        args.initialization is None and not initialization.exists()
+      ):
         initial = training.initialization_bundle()
         if args.prepare_initialization:
           expected[initialization_version] = _preparation_fingerprint(initial)
