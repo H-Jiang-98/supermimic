@@ -113,6 +113,7 @@ class EITTrainingCfg:
   cov_microbatch_size: int = 1
   cov_validation_windows: int = 8
   cov_validation_horizon: int = 16
+  max_episode_steps: int = 500
 
   def __post_init__(self):
     if self.lambda_nll is not None and (
@@ -122,6 +123,7 @@ class EITTrainingCfg:
     ):
       raise ValueError("lambda_nll must be finite and nonnegative")
     for name in (
+      "max_episode_steps",
       "cov_num_windows",
       "cov_horizon",
       "cov_microbatch_size",
@@ -147,6 +149,8 @@ def saved_loop_config(checkpoint: dict) -> dict:
     config.update(
       {k: v for k, v in defaults.items() if k.startswith("cov_") or k == "lambda_nll"}
     )
+  # Historical training timeout was ten seconds at 50 Hz.
+  config.setdefault("max_episode_steps", 500)
   return config
 
 

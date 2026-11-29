@@ -293,6 +293,46 @@ def test_mujoco_limits_reach_model(config, tmp_path, monkeypatch, solver, expect
     train_eit.main()
 
 
+@pytest.mark.parametrize("limit", [None, 1, 7, 1000])
+def test_episode_timeout_at_requested_control_step(
+  config, tmp_path, monkeypatch, limit
+):
+  import torch
+  from mjlab.envs import ManagerBasedRlEnv
+
+  from supermimic.scripts import train_eit
+
+  if limit is not None:
+    config["training"]["max_episode_steps"] = limit
+  _, _, (prepare, _) = plan(config, tmp_path)
+
+  class TimeoutChecked(Exception):
+    pass
+
+  def inspect_timeout(cfg, num_envs, device):
+    raw = object.__new__(ManagerBasedRlEnv)
+    raw.cfg = cfg
+    expected = 500 if limit is None else limit
+    assert raw.max_episode_length == expected
+    raw.episode_length_buf = torch.tensor([expected - 1, expected])
+    term = cfg.terminations["time_out"]
+    assert term.time_out and term.func(raw).tolist() == [False, True]
+    raise TimeoutChecked
+
+  monkeypatch.setattr(sys, "argv", next(iter(prepare.values()))[0][2:])
+  monkeypatch.setattr(train_eit, "create_env", inspect_timeout)
+  monkeypatch.setenv("WANDB_MODE", "disabled")
+  with pytest.raises(TimeoutChecked):
+    train_eit.main()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_invalid_episode_limit(config, tmp_path, limit):
+  config["training"]["max_episode_steps"] = limit
+  with pytest.raises(ValueError, match="max_episode_steps"):
+    plan(config, tmp_path)
+
+
 @pytest.mark.parametrize("option", ["eager", "policy_cuda_graphs"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_execution_flag_is_forwarded_to_both_phases(config, tmp_path, option, enabled):

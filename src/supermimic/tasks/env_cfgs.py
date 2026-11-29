@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import fields
 from typing import cast
 
@@ -191,7 +192,9 @@ def current_body_pose_reward(
   return torch.exp(-error.mean(-1) / std**2)
 
 
-def configure_estimator_env_cfg(cfg: ManagerBasedRlEnvCfg) -> ManagerBasedRlEnvCfg:
+def configure_estimator_env_cfg(
+  cfg: ManagerBasedRlEnvCfg, *, max_episode_steps: int | None = None
+) -> ManagerBasedRlEnvCfg:
   """Prepare the G1 GenCoord environment for the versioned estimator actor.
 
   The runner owns the single Gaussian measurement draw. These terms expose its
@@ -211,6 +214,13 @@ def configure_estimator_env_cfg(cfg: ManagerBasedRlEnvCfg) -> ManagerBasedRlEnvC
       "Apply patches/mjlab-1.6.0-post-step-kinematics.patch to the mjlab checkout."
     )
   cfg.forward_before_rl_signals = True
+  if max_episode_steps is not None:
+    step_dt = cfg.sim.mujoco.timestep * cfg.decimation
+    duration = max_episode_steps * step_dt
+    # mjlab uses ceil(duration / step_dt). Avoid an extra step from rounding.
+    if duration / step_dt > max_episode_steps:
+      duration = math.nextafter(duration, 0.0)
+    cfg.episode_length_s = duration
   motion.fixed_reference_alignment = True
   for name, orientation in (("motion_body_pos", False), ("motion_body_ori", True)):
     term = cfg.rewards[name]

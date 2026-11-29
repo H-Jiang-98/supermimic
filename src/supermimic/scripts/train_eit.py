@@ -141,6 +141,12 @@ def main():
     "--num-envs", type=int, default=1024, help="Parallel physical environments"
   )
   parser.add_argument(
+    "--max-episode-steps",
+    type=int,
+    default=EITTrainingCfg.max_episode_steps,
+    help="Maximum control steps per physical episode. Resume uses the saved limit.",
+  )
+  parser.add_argument(
     "--max-iterations",
     type=int,
     default=1_000_000,
@@ -318,7 +324,6 @@ def main():
   motion = cast(MotionCommandCfg, env_cfg.commands["motion"])
   motion.motion_file = str(Path(args.motion_file).expanduser())
   motion.sampling_mode = "uniform"
-  configure_estimator_env_cfg(env_cfg)
   if args.resume:
     saved = torch.load(args.resume, map_location=args.device, weights_only=True)
     EITTraining._check_checkpoint_version(saved)
@@ -367,6 +372,7 @@ def main():
     )
     runner_cfg.policy.batch_size = args.policy_microbatch_size
     loop_cfg = EITTrainingCfg(
+      max_episode_steps=args.max_episode_steps,
       validation_stride=args.validation_stride,
       validation_batch_size=args.validation_batch_size,
       posterior_save_stride=args.posterior_save_stride,
@@ -430,6 +436,7 @@ def main():
   motion.sampling_mode = (
     "external" if runner_cfg.sampling_mode == "return" else runner_cfg.sampling_mode
   )
+  configure_estimator_env_cfg(env_cfg, max_episode_steps=loop_cfg.max_episode_steps)
   env = create_env(env_cfg, num_envs, args.device)
   try:
     runner = SuperMimicRunner(

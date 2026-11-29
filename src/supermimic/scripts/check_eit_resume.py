@@ -67,7 +67,7 @@ def _verify(checkpoint: Path, motion_file: Path, device: str, reference: Path):
   motion.sampling_mode = (
     "external" if cfg.sampling_mode == "return" else cfg.sampling_mode
   )
-  configure_estimator_env_cfg(env_cfg)
+  configure_estimator_env_cfg(env_cfg, max_episode_steps=loop.max_episode_steps)
   env = create_env(env_cfg, saved["num_envs"], device)
   try:
     runner = SuperMimicRunner(env, cfg, "SuperMimic-GenCoord-G1", device=device)

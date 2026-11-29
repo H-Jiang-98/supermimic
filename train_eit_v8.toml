@@ -21,6 +21,7 @@ jacobian_backend = "increment" # 35 维网络增量求导，再通过积分组�
 eager = false # CUDA 默认编译训练热点，true 用于 eager 对照。
 policy_cuda_graphs = true # 完整 actor–critic 更新单图回放；actor 尾批整次回退，eager=true 关闭。
 num_envs = 2048
+max_episode_steps = 1000 # 每个环境单个 episode 的控制步上限。当前 50 Hz 下为 20 秒。
 max_iterations = 30_000 # 每个环境的累计物理步数
 buffer_size = 1000
 replay_ratio = 16

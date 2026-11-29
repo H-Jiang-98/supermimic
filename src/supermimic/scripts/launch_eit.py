@@ -56,6 +56,8 @@ def _training_args(settings: dict) -> list[str]:
   for name, value in settings.items():
     if not name.isidentifier() or name in reserved:
       raise ValueError(f"Invalid [training] option: {name}")
+    if name == "max_episode_steps" and (type(value) is not int or value < 1):
+      raise ValueError("training.max_episode_steps must be a positive integer")
     flag = "--" + name.replace("_", "-")
     if name in ("eager", "policy_cuda_graphs", "stepwise_motion_encoder"):
       if type(value) is not bool:

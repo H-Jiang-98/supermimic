@@ -265,15 +265,14 @@ def main():
   motion = cast(MotionCommandCfg, env_cfg.commands["motion"])
   motion.motion_file = str(args.motion_file.resolve())
   motion.sampling_mode = "uniform"
-  configure_estimator_env_cfg(env_cfg)
+  # Retain every posterior for the audit; collect with the checkpoint's episode limit.
+  loop_cfg = replace(
+    EITTrainingCfg(**saved_loop_config(saved)), posterior_save_stride=1
+  )
+  configure_estimator_env_cfg(env_cfg, max_episode_steps=loop_cfg.max_episode_steps)
   env = create_env(env_cfg, args.num_envs, "cpu")
   try:
     runner = SuperMimicRunner(env, cfg, task, device="cpu")
-    # Retain every collected posterior for this comparison, and select policy
-    # probes using the checkpoint's actual train/validation episode split.
-    loop_cfg = replace(
-      EITTrainingCfg(**saved_loop_config(saved)), posterior_save_stride=1
-    )
     training = EITTraining(
       runner, loop_cfg, BeliefPolicyLearnerCfg(**saved["policy_config"])
     )
