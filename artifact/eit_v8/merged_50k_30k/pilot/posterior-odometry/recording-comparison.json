@@ -1,0 +1,210 @@
+{
+  "same_noise_schedule_termination": true,
+  "max_action_difference": 0.00011324882507324219,
+  "episodes": [
+    {
+      "path": "0Hz/episodes/Belief-NLL1-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 5.245208740234375e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/Belief-NLL1-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 5.125999450683594e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/GT-Estimated/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 5.5789947509765625e-05,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/GT-Estimated/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 9.5367431640625e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/Mean-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 6.4373016357421875e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/Mean-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 0.00011324882507324219,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/Belief-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 6.198883056640625e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/Belief-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 5.245208740234375e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/GT/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 9.059906005859375e-06,
+      "steps": 32
+    },
+    {
+      "path": "0Hz/episodes/GT/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 7.43865966796875e-05,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Belief-NLL1-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 3.814697265625e-06,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Belief-NLL1-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 3.0994415283203125e-06,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/GT-Estimated/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.6689300537109375e-06,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/GT-Estimated/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.1205673217773438e-05,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Mean-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 2.1457672119140625e-06,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Mean-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.5497207641601562e-05,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Belief-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 6.67572021484375e-06,
+      "steps": 32
+    },
+    {
+      "path": "0.5Hz/episodes/Belief-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 6.842613220214844e-05,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Belief-NLL1-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 3.933906555175781e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Belief-NLL1-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 3.0994415283203125e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/GT-Estimated/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 2.1457672119140625e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/GT-Estimated/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 4.589557647705078e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Mean-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 4.0531158447265625e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Mean-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 8.344650268554688e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Belief-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 6.67572021484375e-06,
+      "steps": 32
+    },
+    {
+      "path": "5Hz/episodes/Belief-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 7.557868957519531e-05,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Belief-NLL1-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 4.291534423828125e-06,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Belief-NLL1-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 2.9802322387695312e-06,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/GT-Estimated/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.6689300537109375e-06,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/GT-Estimated/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.537799835205078e-05,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Mean-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 5.7220458984375e-06,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Mean-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 1.3649463653564453e-05,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Belief-in-Loop/walk1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 7.450580596923828e-06,
+      "steps": 32
+    },
+    {
+      "path": "2Hz/episodes/Belief-in-Loop/fallAndGetUp1_subject1.npz/2718.npz",
+      "first_action_max_abs": 0.0,
+      "actions_max_abs": 9.655952453613281e-06,
+      "steps": 32
+    }
+  ]
+}

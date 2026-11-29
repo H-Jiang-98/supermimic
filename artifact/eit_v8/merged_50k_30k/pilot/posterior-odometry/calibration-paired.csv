@@ -1,0 +1,325 @@
+heading_hz,mode,training_steps,component,metric,delta_vs_zero,lo,hi
+0.5,GT-Estimated,50000,Height,rmse,1.4649286933510197e-07,6.043619227291686e-08,4.385154656061374e-07
+0.5,GT-Estimated,50000,Height,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Height,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Roll,rmse,-4.698221430232685e-07,-1.1085739352878488e-06,-1.1832294644076313e-08
+0.5,GT-Estimated,50000,Roll,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Roll,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Pitch,rmse,1.100301811773896e-06,1.1135076716239922e-07,2.1652792401294363e-06
+0.5,GT-Estimated,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vx,rmse,-2.78026989455199e-07,-4.763438906027484e-07,-4.394874845992103e-10
+0.5,GT-Estimated,50000,Body vx,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vy,rmse,4.226853679567544e-08,-3.6046970131042855e-08,1.8315199070556565e-07
+0.5,GT-Estimated,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vz,rmse,-4.479405911472778e-08,-9.336244277680095e-08,-2.8417660655200017e-08
+0.5,GT-Estimated,50000,Body vz,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,World x,rmse,1.0740630715933008e-05,5.2112183750452346e-06,6.943211696530671e-05
+0.5,GT-Estimated,50000,World x,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,World x,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,World y,rmse,-1.5559878407955807e-06,-4.706505401852468e-06,4.880891056213699e-06
+0.5,GT-Estimated,50000,World y,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,World y,coverage2_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Yaw,rmse,1.6330875327597028e-06,5.734165040571781e-07,2.275799482642782e-06
+0.5,GT-Estimated,50000,Yaw,coverage1_pct,0.0,0.0,0.0
+0.5,GT-Estimated,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Height,rmse,1.011374101134166e-08,-1.9892879915550665e-07,4.3421414189226404e-07
+0.5,Mean-in-Loop,50000,Height,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Height,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Roll,rmse,-9.63596849368198e-07,-1.3081039414719609e-06,-6.391999806398818e-07
+0.5,Mean-in-Loop,50000,Roll,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Roll,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Pitch,rmse,-1.9199121816249054e-06,-2.1657139345210297e-06,-1.9199121816249054e-06
+0.5,Mean-in-Loop,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vx,rmse,-6.260884464759364e-07,-1.110502797233015e-06,-3.916534475900679e-08
+0.5,Mean-in-Loop,50000,Body vx,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vy,rmse,3.48909928726826e-11,-2.5004309220366672e-08,4.720103573274681e-08
+0.5,Mean-in-Loop,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vz,rmse,4.1169483655512096e-09,-5.788344739632301e-08,3.3479692920779236e-08
+0.5,Mean-in-Loop,50000,Body vz,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,World x,rmse,-3.303465442705544e-05,-0.00012793085689866146,1.3176966526806666e-05
+0.5,Mean-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,World x,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,World y,rmse,1.0800375380703997e-06,6.691177869555531e-07,6.16284750176721e-06
+0.5,Mean-in-Loop,50000,World y,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Yaw,rmse,-6.337629459007843e-06,-1.0022985964752706e-05,7.422107790588939e-07
+0.5,Mean-in-Loop,50000,Yaw,coverage1_pct,0.0,0.0,0.0
+0.5,Mean-in-Loop,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Height,rmse,-3.4993828945673044e-09,-2.4235652695825394e-07,9.035231868237403e-08
+0.5,Belief-in-Loop,50000,Height,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Height,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Roll,rmse,-7.026075038440993e-08,-4.2777838693552894e-07,5.09309866170149e-07
+0.5,Belief-in-Loop,50000,Roll,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Roll,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Pitch,rmse,-9.476995919965869e-07,-1.5205449357957868e-06,-1.7132475899073185e-07
+0.5,Belief-in-Loop,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vx,rmse,-7.736322008705665e-08,-1.2823340048845333e-07,-1.8453545365393342e-08
+0.5,Belief-in-Loop,50000,Body vx,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vy,rmse,-1.2462800180745859e-08,-9.707640510892013e-08,4.384322117856332e-08
+0.5,Belief-in-Loop,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vz,rmse,-1.0742614547920581e-08,-1.298636510826956e-08,-7.891254635850053e-09
+0.5,Belief-in-Loop,50000,Body vz,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,World x,rmse,7.176129661168318e-06,6.622872755546183e-06,9.531839020304744e-06
+0.5,Belief-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,World x,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,World y,rmse,4.139525688895418e-06,-2.0401894725852188e-06,6.654941204775611e-06
+0.5,Belief-in-Loop,50000,World y,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Yaw,rmse,8.358089447213501e-07,-3.7296274046916267e-07,1.7581229889707117e-06
+0.5,Belief-in-Loop,50000,Yaw,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-in-Loop,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Height,rmse,1.4666489761561152e-07,1.4167046108459758e-07,1.5832290184425446e-07
+0.5,Belief-NLL1-in-Loop,30000,Height,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Height,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Roll,rmse,1.3080549126354146e-06,7.847554621132069e-07,1.9791235213451053e-06
+0.5,Belief-NLL1-in-Loop,30000,Roll,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Roll,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Pitch,rmse,1.3714045071222536e-06,9.139485485087917e-07,1.8366104488354296e-06
+0.5,Belief-NLL1-in-Loop,30000,Pitch,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Pitch,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vx,rmse,4.49365690075032e-08,-2.1432081755146104e-08,7.87825871900738e-08
+0.5,Belief-NLL1-in-Loop,30000,Body vx,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vx,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vy,rmse,-1.6524765167336142e-08,-6.565037866113066e-08,5.493632301845075e-08
+0.5,Belief-NLL1-in-Loop,30000,Body vy,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vy,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vz,rmse,1.8659245523688917e-08,1.6706735994631572e-08,2.1197189087329704e-08
+0.5,Belief-NLL1-in-Loop,30000,Body vz,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Body vz,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,World x,rmse,1.5247406538243524e-05,-1.2296130091904445e-06,2.212990005823201e-05
+0.5,Belief-NLL1-in-Loop,30000,World x,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,World x,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,World y,rmse,5.5127515339314925e-06,-3.7542922497468822e-06,1.0357671845984129e-05
+0.5,Belief-NLL1-in-Loop,30000,World y,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,World y,coverage2_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Yaw,rmse,-1.461144703007733e-07,-2.2526834519975836e-06,1.0767919671472725e-06
+0.5,Belief-NLL1-in-Loop,30000,Yaw,coverage1_pct,0.0,0.0,0.0
+0.5,Belief-NLL1-in-Loop,30000,Yaw,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Height,rmse,1.3007243858609296e-05,-8.146205436321274e-07,5.5853753857526556e-05
+2,GT-Estimated,50000,Height,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Height,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Roll,rmse,5.517560918211206e-05,1.8929167686809745e-05,0.00010621885006706355
+2,GT-Estimated,50000,Roll,coverage1_pct,-1.5625,-3.125,0.0
+2,GT-Estimated,50000,Roll,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Pitch,rmse,0.0008270005116739476,0.0001359987709113608,0.0015690245140051462
+2,GT-Estimated,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Body vx,rmse,4.750702788478001e-06,1.1652229528376357e-06,7.345917332569896e-06
+2,GT-Estimated,50000,Body vx,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Body vy,rmse,9.372845450994483e-06,9.706512532209333e-07,2.4964772466731788e-05
+2,GT-Estimated,50000,Body vy,coverage1_pct,-1.5625,-3.125,0.0
+2,GT-Estimated,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Body vz,rmse,-1.1467482166488407e-06,-3.9065507959484824e-06,-6.675073217776717e-08
+2,GT-Estimated,50000,Body vz,coverage1_pct,1.5625,0.0,3.125
+2,GT-Estimated,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,World x,rmse,-0.0007191801647516982,-0.011696642997614082,0.0006653777064098421
+2,GT-Estimated,50000,World x,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,World x,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,World y,rmse,-0.006824044436861243,-0.010840302266771129,0.00039910636724527215
+2,GT-Estimated,50000,World y,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,World y,coverage2_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Yaw,rmse,-0.17483887734641002,-0.2707569234286207,-0.006334313955922877
+2,GT-Estimated,50000,Yaw,coverage1_pct,0.0,0.0,0.0
+2,GT-Estimated,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Height,rmse,1.4206663970839362e-05,-7.879326759885341e-06,6.1209002490209e-05
+2,Mean-in-Loop,50000,Height,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Height,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Roll,rmse,-5.442832894989036e-05,-0.0001317248896270662,1.8457724642123585e-05
+2,Mean-in-Loop,50000,Roll,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Roll,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Pitch,rmse,0.00015310682454039437,-1.088162955920069e-05,0.0005645968074178276
+2,Mean-in-Loop,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Body vx,rmse,-6.846269285353673e-05,-0.0001243279028741856,-7.986319835520672e-07
+2,Mean-in-Loop,50000,Body vx,coverage1_pct,-1.5625,-3.125,0.0
+2,Mean-in-Loop,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Body vy,rmse,9.360387545889748e-05,1.078276848365256e-07,0.00028160490861493803
+2,Mean-in-Loop,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Body vz,rmse,6.030143283486389e-06,-2.6783512185879488e-08,2.0195312145691868e-05
+2,Mean-in-Loop,50000,Body vz,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,World x,rmse,-0.0003891639487769716,-0.0006534098243833331,-0.0002831693257476786
+2,Mean-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,World x,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,World y,rmse,-0.003653162659018605,-0.005183407932364936,-0.000244222149805573
+2,Mean-in-Loop,50000,World y,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Yaw,rmse,-0.22116510425565128,-0.3428144564771869,0.0015456402287841176
+2,Mean-in-Loop,50000,Yaw,coverage1_pct,0.0,0.0,0.0
+2,Mean-in-Loop,50000,Yaw,coverage2_pct,10.9375,0.0,21.875
+2,Belief-in-Loop,50000,Height,rmse,-3.806329071054382e-05,-0.00010555700443468097,-1.6214084957888453e-05
+2,Belief-in-Loop,50000,Height,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Height,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Roll,rmse,8.202370601834152e-05,-0.00014792832356813612,0.00046388433438579457
+2,Belief-in-Loop,50000,Roll,coverage1_pct,-3.125,-6.25,0.0
+2,Belief-in-Loop,50000,Roll,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Pitch,rmse,-0.0007395459375087177,-0.0008462955801950556,-0.0006825856653880913
+2,Belief-in-Loop,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vx,rmse,-0.00010057127205280458,-0.00017278494513506965,-1.7013431323473216e-05
+2,Belief-in-Loop,50000,Body vx,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vy,rmse,7.889411041961392e-06,-1.5824799959179847e-05,2.4034186030474913e-05
+2,Belief-in-Loop,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vy,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vz,rmse,-1.519690127529949e-06,-3.8283954234275e-06,-1.0696294035217324e-07
+2,Belief-in-Loop,50000,Body vz,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,World x,rmse,0.0033426246718786246,-0.00014313608169991276,0.004765598989247444
+2,Belief-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,World x,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,World y,rmse,-0.0005126969984883267,-0.001196932199029277,0.0015760039321228714
+2,Belief-in-Loop,50000,World y,coverage1_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+2,Belief-in-Loop,50000,Yaw,rmse,-0.16103631847490263,-0.21285424803103892,-0.09657132905311627
+2,Belief-in-Loop,50000,Yaw,coverage1_pct,12.5,3.125,21.875
+2,Belief-in-Loop,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Height,rmse,-5.2971734022855266e-05,-0.00014250015805228333,1.0060515373611079e-05
+2,Belief-NLL1-in-Loop,30000,Height,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Height,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Roll,rmse,-0.0004556577871747125,-0.0007101890889633922,-0.00025703874220989187
+2,Belief-NLL1-in-Loop,30000,Roll,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Roll,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Pitch,rmse,0.0004156456013960086,0.0001717619213355559,0.0006553453949612598
+2,Belief-NLL1-in-Loop,30000,Pitch,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Pitch,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vx,rmse,2.6606981689936138e-05,2.6606981689936138e-05,3.214897938799699e-05
+2,Belief-NLL1-in-Loop,30000,Body vx,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vx,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vy,rmse,1.209668044024892e-05,2.636480463932833e-06,2.6531482211308854e-05
+2,Belief-NLL1-in-Loop,30000,Body vy,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vy,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vz,rmse,1.4310756156488136e-07,-1.496019087415812e-06,3.5097748858903266e-06
+2,Belief-NLL1-in-Loop,30000,Body vz,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Body vz,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,World x,rmse,-0.005198376639692803,-0.0067669565724974845,-0.003912357275418832
+2,Belief-NLL1-in-Loop,30000,World x,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,World x,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,World y,rmse,-0.0013148084782468317,-0.005735436513124137,0.0006224175575892943
+2,Belief-NLL1-in-Loop,30000,World y,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,World y,coverage2_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Yaw,rmse,-0.17863836446601855,-0.24236657358150637,-0.08674847922279172
+2,Belief-NLL1-in-Loop,30000,Yaw,coverage1_pct,0.0,0.0,0.0
+2,Belief-NLL1-in-Loop,30000,Yaw,coverage2_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,Height,rmse,-0.0007949972355785762,-0.003330568491557079,5.825031841433237e-06
+5,GT-Estimated,50000,Height,coverage1_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,Height,coverage2_pct,3.125,0.0,6.25
+5,GT-Estimated,50000,Roll,rmse,-0.00017738819413354312,-0.00047752948682322494,3.838178504483869e-05
+5,GT-Estimated,50000,Roll,coverage1_pct,-1.5625,-3.125,0.0
+5,GT-Estimated,50000,Roll,coverage2_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,Pitch,rmse,0.008641868209718573,-0.00025702117019638093,0.017888416778302163
+5,GT-Estimated,50000,Pitch,coverage1_pct,1.5625,0.0,3.125
+5,GT-Estimated,50000,Pitch,coverage2_pct,-1.5625,-3.125,0.0
+5,GT-Estimated,50000,Body vx,rmse,-0.00014347130124666221,-0.00022879224776198304,-2.5298203173207412e-05
+5,GT-Estimated,50000,Body vx,coverage1_pct,1.5625,0.0,3.125
+5,GT-Estimated,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,Body vy,rmse,-0.0002104717730927741,-0.0005921509388835677,-5.014025758462437e-06
+5,GT-Estimated,50000,Body vy,coverage1_pct,3.125,0.0,6.25
+5,GT-Estimated,50000,Body vy,coverage2_pct,3.125,0.0,6.25
+5,GT-Estimated,50000,Body vz,rmse,-8.255488866959482e-07,-2.2367092357561402e-06,-2.988722066360472e-07
+5,GT-Estimated,50000,Body vz,coverage1_pct,-1.5625,-3.125,0.0
+5,GT-Estimated,50000,Body vz,coverage2_pct,1.5625,0.0,3.125
+5,GT-Estimated,50000,World x,rmse,-0.013126045658337748,-0.12694302204946317,-0.001934301807938077
+5,GT-Estimated,50000,World x,coverage1_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,World x,coverage2_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,World y,rmse,-0.005881447388322414,-0.00793480353817344,-0.0026660261988340483
+5,GT-Estimated,50000,World y,coverage1_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,World y,coverage2_pct,0.0,0.0,0.0
+5,GT-Estimated,50000,Yaw,rmse,-0.7942343099760214,-1.4597868514535906,0.1525435690882626
+5,GT-Estimated,50000,Yaw,coverage1_pct,9.375,-18.75,37.5
+5,GT-Estimated,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Height,rmse,7.586831788530812e-06,-4.964068342805383e-05,0.00012444722742918635
+5,Mean-in-Loop,50000,Height,coverage1_pct,-1.5625,-3.125,0.0
+5,Mean-in-Loop,50000,Height,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Roll,rmse,0.003219151210723886,0.0006717889201682259,0.0055984294710264
+5,Mean-in-Loop,50000,Roll,coverage1_pct,4.6875,3.125,6.25
+5,Mean-in-Loop,50000,Roll,coverage2_pct,-4.6875,-9.375,0.0
+5,Mean-in-Loop,50000,Pitch,rmse,0.002687071623883347,0.0017378426416793658,0.005411232989578102
+5,Mean-in-Loop,50000,Pitch,coverage1_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Pitch,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Body vx,rmse,-0.0008720618128841631,-0.0016299206331407343,3.4976983652561244e-05
+5,Mean-in-Loop,50000,Body vx,coverage1_pct,-4.6875,-9.375,0.0
+5,Mean-in-Loop,50000,Body vx,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Body vy,rmse,-0.00026354921854751523,-0.0008234674620045263,1.2961994583782221e-05
+5,Mean-in-Loop,50000,Body vy,coverage1_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Body vy,coverage2_pct,-1.5625,-3.125,0.0
+5,Mean-in-Loop,50000,Body vz,rmse,-0.0001374760778367623,-0.0004613811467723272,2.7227973940779915e-07
+5,Mean-in-Loop,50000,Body vz,coverage1_pct,-6.25,-12.5,0.0
+5,Mean-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,World x,rmse,-0.0496893266862064,-0.11557296073011125,-0.020936564685598125
+5,Mean-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,World x,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,World y,rmse,-0.08884160696249888,-0.12596869827352197,-0.006666528448698861
+5,Mean-in-Loop,50000,World y,coverage1_pct,1.5625,0.0,3.125
+5,Mean-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+5,Mean-in-Loop,50000,Yaw,rmse,-0.8947283765591625,-1.622366652804351,0.1851916674620797
+5,Mean-in-Loop,50000,Yaw,coverage1_pct,6.25,-18.75,31.25
+5,Mean-in-Loop,50000,Yaw,coverage2_pct,10.9375,0.0,21.875
+5,Belief-in-Loop,50000,Height,rmse,0.002133098714943771,5.215716498663259e-05,0.007897079644981209
+5,Belief-in-Loop,50000,Height,coverage1_pct,-1.5625,-3.125,0.0
+5,Belief-in-Loop,50000,Height,coverage2_pct,-10.9375,-18.75,-3.125
+5,Belief-in-Loop,50000,Roll,rmse,-0.0024564366874853527,-0.00744043245558193,0.0004128343356352149
+5,Belief-in-Loop,50000,Roll,coverage1_pct,1.5625,0.0,3.125
+5,Belief-in-Loop,50000,Roll,coverage2_pct,6.25,0.0,12.5
+5,Belief-in-Loop,50000,Pitch,rmse,0.03325558038871701,-0.0006299567054237065,0.0562593001115258
+5,Belief-in-Loop,50000,Pitch,coverage1_pct,-3.125,-3.125,-3.125
+5,Belief-in-Loop,50000,Pitch,coverage2_pct,-7.8125,-15.625,0.0
+5,Belief-in-Loop,50000,Body vx,rmse,-0.0019658297260837787,-0.0037284508374719194,-5.813886690131387e-08
+5,Belief-in-Loop,50000,Body vx,coverage1_pct,-1.5625,-3.125,0.0
+5,Belief-in-Loop,50000,Body vx,coverage2_pct,1.5625,0.0,3.125
+5,Belief-in-Loop,50000,Body vy,rmse,-0.00026184968308877454,-0.0006585862846319179,-5.629200753448638e-06
+5,Belief-in-Loop,50000,Body vy,coverage1_pct,-3.125,-6.25,0.0
+5,Belief-in-Loop,50000,Body vy,coverage2_pct,-1.5625,-3.125,0.0
+5,Belief-in-Loop,50000,Body vz,rmse,0.0004908403203159328,3.4730961244178182e-06,0.0012768697311632687
+5,Belief-in-Loop,50000,Body vz,coverage1_pct,1.5625,0.0,3.125
+5,Belief-in-Loop,50000,Body vz,coverage2_pct,0.0,0.0,0.0
+5,Belief-in-Loop,50000,World x,rmse,0.10073839458686962,0.015028857019776076,0.7751244239094809
+5,Belief-in-Loop,50000,World x,coverage1_pct,0.0,0.0,0.0
+5,Belief-in-Loop,50000,World x,coverage2_pct,-3.125,-6.25,0.0
+5,Belief-in-Loop,50000,World y,rmse,-0.5155414976630766,-0.7663672824823804,-0.001147992294873279
+5,Belief-in-Loop,50000,World y,coverage1_pct,1.5625,0.0,3.125
+5,Belief-in-Loop,50000,World y,coverage2_pct,0.0,0.0,0.0
+5,Belief-in-Loop,50000,Yaw,rmse,-0.5528381595942378,-1.1626442476223868,0.040911276731938395
+5,Belief-in-Loop,50000,Yaw,coverage1_pct,10.9375,-25.0,46.875
+5,Belief-in-Loop,50000,Yaw,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Height,rmse,-0.0014382536743998697,-0.0032655315363851467,-0.0001686181272121945
+5,Belief-NLL1-in-Loop,30000,Height,coverage1_pct,-1.5625,-3.125,0.0
+5,Belief-NLL1-in-Loop,30000,Height,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Roll,rmse,0.0005084421239911208,-0.0013715768577004517,0.002009473225466185
+5,Belief-NLL1-in-Loop,30000,Roll,coverage1_pct,-3.125,-6.25,0.0
+5,Belief-NLL1-in-Loop,30000,Roll,coverage2_pct,1.5625,0.0,3.125
+5,Belief-NLL1-in-Loop,30000,Pitch,rmse,-0.0005290538870364458,-0.003819115298227038,0.0026698934791500317
+5,Belief-NLL1-in-Loop,30000,Pitch,coverage1_pct,4.6875,3.125,6.25
+5,Belief-NLL1-in-Loop,30000,Pitch,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Body vx,rmse,9.0307576019244e-05,6.906487534652506e-07,0.0003155855445377345
+5,Belief-NLL1-in-Loop,30000,Body vx,coverage1_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Body vx,coverage2_pct,-1.5625,-3.125,0.0
+5,Belief-NLL1-in-Loop,30000,Body vy,rmse,-0.0007566023269801325,-0.0017775326402906244,-9.304513064448128e-05
+5,Belief-NLL1-in-Loop,30000,Body vy,coverage1_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Body vy,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Body vz,rmse,0.00027445189814498394,-2.014469058064794e-06,0.0008805978913131868
+5,Belief-NLL1-in-Loop,30000,Body vz,coverage1_pct,3.125,0.0,6.25
+5,Belief-NLL1-in-Loop,30000,Body vz,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,World x,rmse,-0.01013300301411757,-0.08467616925129506,-0.00019951539672735663
+5,Belief-NLL1-in-Loop,30000,World x,coverage1_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,World x,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,World y,rmse,-0.0333315629979829,-0.042554425602884915,-0.020279154718233716
+5,Belief-NLL1-in-Loop,30000,World y,coverage1_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,World y,coverage2_pct,0.0,0.0,0.0
+5,Belief-NLL1-in-Loop,30000,Yaw,rmse,-0.7008159264155756,-1.3172203807768403,0.04712312891244497
+5,Belief-NLL1-in-Loop,30000,Yaw,coverage1_pct,-12.5,-62.5,37.5
+5,Belief-NLL1-in-Loop,30000,Yaw,coverage2_pct,0.0,0.0,0.0

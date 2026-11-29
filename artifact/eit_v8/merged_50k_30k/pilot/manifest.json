@@ -1,0 +1,142 @@
+{
+  "protocol": "eit_v8_heading_tracking_v1",
+  "checkpoints": {
+    "gt": {
+      "sha256": "b26c34860615ce9c1b790c33d9bd4c3086531906b8b8dfc1a45eff417a686b9a",
+      "training_seed": 2027,
+      "collected_steps": 50000
+    },
+    "mean": {
+      "sha256": "6128316bffa24f29dd0b22b0697c63434248daddb2bcd63bb48fcba2aafa637d",
+      "training_seed": 2027,
+      "collected_steps": 50000
+    },
+    "belief": {
+      "sha256": "b93df277aebffc9ad136a7ce8930685bacbd569cebd70e19bca56f630782dcaf",
+      "training_seed": 2027,
+      "collected_steps": 50000
+    },
+    "belief_nll1": {
+      "sha256": "5091fead6772f325fbfe9152a1d77bca4d1409959b8638791261dec4669df6ec",
+      "training_seed": 2027,
+      "collected_steps": 30000
+    }
+  },
+  "motions": [
+    {
+      "name": "fallAndGetUp1_subject1.npz",
+      "sha256": "c983723a036540e688e2981bc49cf624e367bd240be2dff2b81fca9690c1fabd",
+      "steps": 32
+    },
+    {
+      "name": "walk1_subject1.npz",
+      "sha256": "bdbd3200585aa661f5c8a76744241e342ea0d6401b8d8159495b6c64dc0c0ab7",
+      "steps": 32
+    }
+  ],
+  "seeds": [
+    2718
+  ],
+  "routes": {
+    "GT": [
+      "gt",
+      null
+    ],
+    "GT-Estimated": [
+      "gt",
+      "mean"
+    ],
+    "Mean-in-Loop": [
+      "mean",
+      "mean"
+    ],
+    "Belief-in-Loop": [
+      "belief",
+      "belief"
+    ],
+    "Belief-NLL1-in-Loop": [
+      "belief_nll1",
+      "belief_nll1"
+    ]
+  },
+  "columns": [
+    "mpjpe_cm",
+    "height_cm",
+    "roll_deg",
+    "pitch_deg",
+    "body_velocity_m_s",
+    "root_position_cm",
+    "tracking_reward"
+  ],
+  "friction": 0.75,
+  "com_offset": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "encoder_bias": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "bootstrap_seed": 2718,
+  "bootstrap_samples": 2000,
+  "frequencies": [
+    0,
+    0.5,
+    2,
+    5
+  ],
+  "pilot": true,
+  "kappa_b": 1,
+  "kappa_o": 1,
+  "initial_prior": {
+    "std": [
+      0.03,
+      0.03,
+      0.2,
+      0.12,
+      0.006,
+      0.3
+    ]
+  },
+  "measurement_noise": {
+    "gravity_std": 0.016666666666666666,
+    "angular_velocity_std": 0.06666666666666667,
+    "joint_position_std": 0.0033333333333333335,
+    "joint_velocity_std": 0.16666666666666666
+  },
+  "heading_std": 0.05,
+  "gt_pose_std": [
+    0.03,
+    0.03
+  ],
+  "gt_velocity_std": 0.2,
+  "identity": "bd9d2a3c61ad4bedef517ebd604c8f7a6290cb64ffe4ac7468f2e2b04e7c06f6"
+}
