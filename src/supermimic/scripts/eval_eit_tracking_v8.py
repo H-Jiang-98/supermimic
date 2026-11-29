@@ -22,12 +22,22 @@ PILOT = ("walk1_subject1.npz", "fallAndGetUp1_subject1.npz")
 def load_checkpoints(paths, device):
   saved, fingerprints = {}, {}
   shared = None
+  core_budget = None
   for key, path in paths.items():
     state, sha = load_hashed_checkpoint(path, device)
     cfg = evaluation_config(state, v8_tracking=True)
     inp = cfg.estimator_inputs
-    if not (inp and inp.v8 and inp.residual_actor and inp.group == key):
+    if not (
+      inp
+      and inp.v8
+      and inp.residual_actor
+      and inp.group == ("belief" if key == "belief_nll1" else key)
+    ):
       raise ValueError(f"{path}: expected v8 {key} residual checkpoint")
+    if key != "belief_nll1":
+      if core_budget is not None and state["collected_steps"] != core_budget:
+        raise ValueError("GT, Mean and Belief must use matched training budgets")
+      core_budget = state["collected_steps"]
     identity = (
       state["training_seed"],
       state["collected_steps"],
@@ -36,7 +46,7 @@ def load_checkpoints(paths, device):
       cfg.heading_std,
       cfg.history_length,
     )
-    if shared is not None and identity != shared:
+    if shared is not None and (identity[:1] + identity[2:] != shared[:1] + shared[2:]):
       raise ValueError("Checkpoints differ in training seed, budget, prior or sensing")
     shared = identity
     saved[key] = state
@@ -61,7 +71,11 @@ def frequency_manifest(base, hz):
   manifest: dict = dict(
     base,
     heading_hz=hz,
-    routes={mode: route for mode, route in ROUTES.items() if hz == 0 or mode != "GT"},
+    routes={
+      mode: route
+      for mode, route in base.get("routes", ROUTES).items()
+      if hz == 0 or mode != "GT"
+    },
     study_identity=base["identity"],
   )
   manifest.pop("identity")
@@ -82,8 +96,13 @@ def freeze(folder, manifest):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("command", choices=("run", "report"), nargs="?", default="run")
-  parser.add_argument("--config", type=Path, default=Path("eval_eit_tracking_v8.toml"))
+  parser.add_argument(
+    "command",
+    choices=("run", "report", "posterior", "posterior-report"),
+    nargs="?",
+    default="run",
+  )
+  parser.add_argument("--config", type=Path)
   parser.add_argument("--output", type=Path)
   parser.add_argument(
     "--condition", choices=("nominal", *CONDITIONS), default="nominal"
@@ -100,10 +119,31 @@ def main():
   parser.add_argument("--num-envs", type=int)
   parser.add_argument("--no-compile", action="store_true")
   args = parser.parse_args()
-  paths, clips, seeds, output, execution = read_settings(args.config, routes=ROUTES)
+  if args.config is None:
+    args.config = Path(
+      "eval_eit_posterior_v8.toml"
+      if args.command.startswith("posterior")
+      else "eval_eit_tracking_v8.toml"
+    )
+  routes = dict(ROUTES)
+  if args.config.exists():
+    import tomllib
+
+    with args.config.open("rb") as stream:
+      if "belief_nll1" in tomllib.load(stream)["checkpoints"]:
+        routes["Belief-NLL1-in-Loop"] = ("belief_nll1", "belief_nll1")
+  paths, clips, seeds, output, execution = read_settings(args.config, routes=routes)
+  diagnose = args.command.startswith("posterior")
+  if diagnose:
+    output = output / "posterior-odometry"
   folder = (
     (args.output or output) / ("pilot" if args.pilot else "full") / args.condition
   )
+  if args.command == "posterior-report":
+    from supermimic.validation.posterior_v8_report import build_report
+
+    build_report(folder)
+    return
   if args.command == "report":
     frequency_report(folder)
     return
@@ -119,13 +159,15 @@ def main():
   kb, ko = CONDITIONS.get(args.condition, (1, 1))
   base.update(
     protocol="eit_v8_heading_tracking_v1",
-    routes=ROUTES,
+    routes=routes,
     frequencies=FREQUENCIES,
     pilot=args.pilot,
     kappa_b=kb,
     kappa_o=ko,
     **noise,
   )
+  if diagnose:
+    base["root_posterior"] = "rpv9-heading-v1"
   if args.pilot:
     for motion in base["motions"]:
       motion["steps"] = min(32, motion["steps"])
@@ -165,6 +207,10 @@ def main():
       )
   if not args.dry_run and args.heading_hz is None:
     frequency_report(folder)
+    if diagnose:
+      from supermimic.validation.posterior_v8_report import build_report
+
+      build_report(folder)
 
 
 if __name__ == "__main__":

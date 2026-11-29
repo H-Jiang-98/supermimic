@@ -74,6 +74,7 @@ class NominalRuntime:
     self, paths, manifest, saved, device, capacity, largest_cohort, compile_filter=True
   ):
     self.cfg = cfg = StudyConfig(device=device, num_envs=capacity, evaluation_seed=0)
+    self.routes = manifest.get("routes", self.routes)
     self.manifest = manifest
     self.device = device
     self.motions = {m["name"]: m for m in manifest["motions"]}
@@ -113,7 +114,7 @@ class NominalRuntime:
       wm, actor = load_evaluation_models(self.env, cfg_model, checkpoint, device)
       self.actors[key], self.wms[key] = actor, wm
       self.inputs[key] = cfg_model.estimator_inputs
-      if key in ("mean", "belief"):
+      if key in {route[1] for route in self.routes.values()}:
         self.priors[key], measurement = evaluation_noise(
           wm.initial_prior,
           cfg_model.estimator_inputs.measurement_noise,
@@ -260,7 +261,9 @@ class NominalRuntime:
     return sensor, ref.goal, condition
 
   @torch.inference_mode()
-  def run(self, batch, persist, persist_posterior=None, audit=None):
+  def run(
+    self, batch, persist, persist_posterior=None, audit=None, posterior_output=None
+  ):
     order = list(self.routes)
     rows = sorted(batch, key=lambda s: order.index(s.mode))
     n, cap = len(rows), self.cfg.num_envs
@@ -287,12 +290,17 @@ class NominalRuntime:
       if persist_posterior is not None and belief_slice is not None
       else None
     )
+    root_history = {}
+    if posterior_output is not None:
+      from supermimic.validation.posterior_v8 import RootHistory
+
+      root_history = {key: RootHistory(plans[sl], self.device) for key, sl in filters}
     posterior_episodes = []
     audit_actions = []
     noise = noise_block(
       self.cfg,
       unique,
-      max(plans) + int(recorder is not None),
+      max(plans) + int(recorder is not None or bool(root_history)),
       self.measurement,
       self.device,
     )
@@ -349,7 +357,7 @@ class NominalRuntime:
       sensor = torch.nan_to_num(sensor)
       for key, sl in filters:
         capture = recorder is not None and key == "belief"
-        if not live[sl].any() and not capture:
+        if not live[sl].any() and not capture and key not in root_history:
           continue
         result, filter_bad = self.update_filter(
           key,
@@ -359,6 +367,9 @@ class NominalRuntime:
           sensor[sl, :64],
           std,
         )
+        pre_heading = result
+        applied = torch.zeros_like(filter_bad) if key in root_history else None
+        audit_flags = None if applied_heading is None else applied_heading[frame, sl]
         if heading is not None and self.manifest["heading_hz"] > 0:
           result, filter_bad = heading.correct(
             self.filters[key],
@@ -369,7 +380,20 @@ class NominalRuntime:
             frame,
             noise_ids[sl],
             self.manifest["heading_std"],
-            None if applied_heading is None else applied_heading[frame, sl],
+            applied if applied is not None else audit_flags,
+          )
+        if applied is not None:
+          assert heading is not None
+          if audit_flags is not None:
+            audit_flags.copy_(applied)
+          root_history[key].append(
+            current.index(sl),
+            pre_heading,
+            result,
+            self.filters[key],
+            heading.valid[frame, noise_ids[sl]],
+            self.manifest["heading_std"] * heading.noise[frame, noise_ids[sl]],
+            applied,
           )
         bad[sl] |= filter_bad
         if recorder is not None and key == "belief":
@@ -450,7 +474,9 @@ class NominalRuntime:
               errors.append(rows[i])
             t_write = perf_counter()
             persist(rows[i], status, plans[i], values, terms)
-            if recorder is not None and rows[i].mode == MODE:
+            if (recorder is not None and rows[i].mode == MODE) or (
+              root_history and self.routes[rows[i].mode][1]
+            ):
               posterior_episodes.append((i, status, values))
             write_s += perf_counter() - t_write
             completed[i] = True
@@ -480,6 +506,38 @@ class NominalRuntime:
         fields = recorder.episode(i - sl.start, len(values))
         persist_posterior(rows[i], status, values, self.raw.step_dt, fields)
       write_s += perf_counter() - started
+    if root_history:
+      # At the pre-reset endpoint only proprioception is available to this report.
+      # Early finishes already have that sample on the first inactive tick.
+      assert previous is not None
+      for key, sl in filters:
+        history_buffer = root_history[key]
+        t = history_buffer.start + len(history_buffer.pending)
+        sensor = obs["actor"][sl, :64] + noise[t, noise_ids[sl]]
+        terminal, _ = self.update_filter(
+          key, beliefs[key], previous[sl], self.context[sl], sensor, std
+        )
+        zero = torch.zeros(len(sensor), device=self.device)
+        history_buffer.append(
+          LieState.from_full(obs["full_state"][sl]),
+          terminal,
+          terminal,
+          self.filters[key],
+          zero.bool(),
+          zero,
+          zero.bool(),
+        )
+        for i, status, values in posterior_episodes:
+          if sl.start <= i < sl.stop:
+            history_buffer.save(
+              i - sl.start,
+              posterior_output,
+              self.manifest,
+              rows[i],
+              values,
+              status,
+              self.raw.step_dt,
+            )
     if audit is not None:
       controls = np.stack(audit_actions, axis=1)
       for i, count in enumerate(counts[:n].tolist()):

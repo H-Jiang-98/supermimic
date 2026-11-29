@@ -8,6 +8,7 @@ import json
 from collections import Counter
 from pathlib import Path
 from time import perf_counter
+from zipfile import BadZipFile
 
 from filelock import FileLock
 
@@ -47,6 +48,13 @@ def episode_ready(output, manifest, scenario, planned, record, audit):
           ):
             return False
     except ValueError:
+      return False
+  if manifest.get("root_posterior") and manifest["routes"][scenario.mode][1]:
+    from supermimic.validation.posterior_v8 import read_states
+
+    try:
+      read_states(output, manifest, scenario, track[0], track[1])
+    except (ValueError, OSError, KeyError, EOFError, BadZipFile):
       return False
   if record and scenario.mode == MODE:
     try:
@@ -150,6 +158,7 @@ def run(args, paths, manifest, saved, device, capacity, output):
         persist,
         persist_posterior if args.record_belief_posterior else None,
         audit if args.audit_controls else None,
+        **({"posterior_output": output} if manifest.get("root_posterior") else {}),
       )
       elapsed = perf_counter() - started
       warm = runtime.warmup_s - warm

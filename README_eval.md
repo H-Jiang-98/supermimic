@@ -285,3 +285,25 @@ Viser 常用控件：
 未显式设置时，以上参数从 run 保存值回退到任务默认值；`nconmax` 额外保证至少为 `256`。
 若仍报警，继续增大对应参数并检查机器人状态。更大的容量/上限会增加内存或计算开销，
 不能保证所有状态都收敛；关闭打印也不会解决溢出。
+
+### v8 后验校准与里程计
+
+`python -m supermimic.scripts.eval_eit_tracking_v8 posterior` 使用
+`eval_eit_posterior_v8.toml` 里的冻结权重，在 0、0.5、2、5 Hz 的同次闭环轨迹中评分。
+`--pilot` 选 walk、fall/get-up 各一个 32 步前缀。`--heading-hz` 可单跑一档。
+`posterior-report` 从四档已保存的轨迹离线重建结果。`--condition` 默认为 nominal。
+GT 仅输出物理跟踪，其余路线均记录在线滤波结果。每份报告的 manifest 保存各权重步数、散列、噪声和配对种子。
+
+`posterior-report/calibration-observable.png` 展示高度、roll、pitch 和三个机体系速度分量。
+`calibration-xy-yaw.png` 展示世界系 x、y 和 yaw。x、y 无绝对位置测量；yaw 在有效航向包到达时受到绝对观测。
+图中给出 RMSE、预测标准差以及实际 1σ、2σ 覆盖率。x/y 校准直接使用世界系真值减后验位置，保留初始偏差；
+协方差从后验右局部 RPV9 投影到世界系，yaw 使用包裹角差和航向 Jacobian。
+航向投影奇异的帧单独从 yaw 分母剔除，x/y 继续评分。
+联合指标包含局部六维、世界 x/y/yaw 三维和完整根状态九维的归一化 NEES，以及根状态 NLL。
+
+`packets.csv` 记录调度、真值可测、实际融合的包数以及融合前创新 NIS；
+`packet-update.csv` 记录同帧融合前后的统计。`packet-age.csv` 按距上次实际融合的秒数分箱，0 Hz 和首次融合前单列。
+`odometry.csv` 汇总滤波器自身轨迹、真值旋转下的速度积分及后验旋转下的速度积分。
+轨迹仅平移对齐起点，分别报告 XY 和三维 ATE、终点误差及漂移率。相对漂移率要求对应真值路径长度大于 1 m。
+校准使用执行动作前的 τ 帧；积分另含末动作后的一个本体更新终点。逐轨迹结果按完成和失败前缀汇总，
+`paired.csv` 相对 0 Hz 的区间按 clip 联合重采样，同一 clip 保留所有种子和频率。
