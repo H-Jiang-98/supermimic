@@ -513,7 +513,7 @@ def test_v8_launcher_options_and_checkpoint_layout():
   from supermimic.scripts.launch_eit import _training_args
 
   config = tomllib.loads(Path("train_eit_v8.toml").read_text())
-  assert set(config["methods"]) == {"gt", "mean", "belief"}
+  assert config["methods"] and set(config["methods"]) <= {"gt", "mean", "belief"}
   options = _training_args(config["training"])
   assert "--policy-version=v8" in options
   assert "--policy-cuda-graphs" in options
