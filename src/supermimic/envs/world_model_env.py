@@ -47,7 +47,11 @@ from supermimic.motion_loader import (
 from supermimic.replay_buffer import ReplayBuffer
 from supermimic.utils.helpers import matrix_to_quat, normalized_action_limits
 from supermimic.utils.lie_state import LieState
-from supermimic.utils.validation import validate_rotation
+from supermimic.utils.validation import (
+  raise_if_invalid,
+  rotation_valid,
+  validate_rotation,
+)
 
 if TYPE_CHECKING:
   from supermimic.critic_inputs import CriticInputConfig
@@ -716,6 +720,7 @@ class WorldModelEnv(ABC):
     batch = start.batch.detach().clone()
     shape = (len(start),)
     reference = next(self.dynamics.parameters())
+    invalid = {}
     for key, tail in (
       ("state", (71,)),
       (
@@ -733,9 +738,9 @@ class WorldModelEnv(ABC):
         or value.shape != (*shape, *tail)
         or value.dtype != reference.dtype
         or value.device != reference.device
-        or not torch.isfinite(value).all()
       ):
         raise ValueError(f"Invalid prepared rollout field {key}")
+      invalid[f"Invalid prepared rollout field {key}"] = ~value.isfinite().all()
     for key in ("motion_time", "episode_id", "time_index", "segment_time"):
       value = batch.get(key)
       if (
@@ -743,17 +748,25 @@ class WorldModelEnv(ABC):
         or value.shape != shape
         or value.dtype != torch.long
         or value.device != reference.device
-        or (value < 0).any()
       ):
         raise ValueError(f"Invalid prepared rollout index {key}")
-    if (batch["time_index"] < batch["segment_time"]).any():
-      raise ValueError("Prepared rollout segment starts after its physical frame")
-    if (batch["motion_time"] >= self.motion.motion_ends[-1]).any():
-      raise ValueError("Prepared reference frame exceeds motion bounds")
-    validate_rotation(batch["alignment_rotation"])
-    LieState.from_full(batch["state"]).validate()
-    if not torch.equal(batch["sensor_window"][:, -1, 64:93], batch["prev_action"]):
-      raise ValueError("Stored measurement actions must equal replay prev_action")
+      invalid[f"Invalid prepared rollout index {key}"] = (value < 0).any()
+    invalid["Prepared rollout segment starts after its physical frame"] = (
+      batch["time_index"] < batch["segment_time"]
+    ).any()
+    invalid["Prepared reference frame exceeds motion bounds"] = (
+      batch["motion_time"] >= self.motion.motion_ends[-1]
+    ).any()
+    truth = LieState.from_full(batch["state"])
+    invalid["Rotation must be orthonormal with positive determinant"] = ~(
+      rotation_valid(batch["alignment_rotation"]).all()
+      & rotation_valid(truth.rotation).all()
+    )
+    invalid["LieState velocity must be finite"] = ~truth.velocity.isfinite().all()
+    invalid["Stored measurement actions must equal replay prev_action"] = (
+      batch["sensor_window"][:, -1, 64:93] != batch["prev_action"]
+    ).any()
+    raise_if_invalid(invalid)
     if self.unfiltered_policy:
       return batch, None
     if not isinstance(start.belief, BeliefState):

@@ -9,7 +9,13 @@ import torch
 from tensordict import TensorDict
 
 from supermimic.belief import BeliefState
-from supermimic.posterior_replay import pack_belief, pack_mean, unpack_belief
+from supermimic.estimator_inputs import GaussianMeasurementConfig
+from supermimic.posterior_replay import (
+  POSTERIOR_REPLAY_VERSION,
+  pack_belief,
+  pack_mean,
+  unpack_belief,
+)
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.runners.eit_training import EITTraining
 from supermimic.runners.run_config import validate_eit_checkpoint_contract
@@ -42,7 +48,7 @@ def test_packed_factor_roundtrip_is_exact_and_keeps_covariance_positive():
   restored.validate()
 
 
-def replay_fixture(size, stride, history):
+def replay_fixture(size, stride, history, *, store_compact_cov=True):
   schema = {
     "state": FieldSpec(71),
     "action": FieldSpec(29),
@@ -55,8 +61,40 @@ def replay_fixture(size, stride, history):
     "truncated": FieldSpec(dtype=torch.bool),
   }
   replay = ReplayBuffer(schema, size, 3)
-  replay.enable_posterior_cache(stride, history)
+  replay.enable_posterior_cache(
+    stride,
+    history,
+    store_compact_cov=store_compact_cov,
+    default_joint_pos=torch.zeros(29),
+    measurement_config=GaussianMeasurementConfig(),
+  )
   return replay
+
+
+def test_compact_cache_validates_calibration_at_enable_and_owns_its_offsets():
+  replay = replay_fixture(4, 1, 1, store_compact_cov=False)
+  old = replay.posterior_cache
+  noise = GaussianMeasurementConfig()
+  for offsets, config in (
+    (None, None),
+    (torch.zeros(28), noise),
+    (torch.ones(29, dtype=torch.long), noise),
+    (torch.full((29,), torch.nan), noise),
+    (torch.zeros(29), None),
+  ):
+    with pytest.raises(ValueError, match="calibration"):
+      replay.enable_posterior_cache(
+        1, 1, default_joint_pos=offsets, measurement_config=config
+      )
+    assert replay.posterior_cache is old
+  offsets = torch.arange(29, dtype=torch.float32)
+  replay.enable_posterior_cache(
+    1, 1, default_joint_pos=offsets, measurement_config=noise
+  )
+  offsets.zero_()
+  torch.testing.assert_close(
+    replay.posterior_cache.default_joint_pos, torch.arange(29, dtype=torch.float32)
+  )
 
 
 @pytest.mark.parametrize(
@@ -66,7 +104,7 @@ def replay_fixture(size, stride, history):
 def test_sparse_ring_retains_exact_histories_across_asynchronous_resets(
   size, stride, history
 ):
-  replay = replay_fixture(size, stride, history)
+  replay = replay_fixture(size, stride, history, store_compact_cov=False)
   cache = replay.posterior_cache
   b = belief()
   episodes = torch.arange(3)
@@ -228,6 +266,7 @@ def test_normalization_indexes_only_new_retained_slots_and_reports_all_revisions
       loop.update_input_normalization()
     index.assert_called_once()
     assert index.call_args.args[2].numel() == expected_samples
+    assert "posterior_revision_gap_min" not in loop._cache_counts
     budget = loop._cache_budget
     assert budget["normalization_samples"] == expected_samples
     valid = (cache.sequences >= replay.insert_count - replay.num_transitions) & (
@@ -322,6 +361,21 @@ def test_saved_stride_wins_on_restore_and_v3_remains_readable_but_not_resumable(
     EITTraining._check_checkpoint_version(old)
 
 
+@pytest.mark.parametrize("populated", [False, True])
+def test_pre_compact_checkpoint_restores_full_storage(populated):
+  target = training()
+  if populated:
+    advance(target)
+  checkpoint = target.state_dict()
+  checkpoint["loop_config"].pop("store_compact_cov")
+  checkpoint["posterior_replay_protocol"] = POSTERIOR_REPLAY_VERSION
+  target.load_state_dict(checkpoint)
+  cache = target.runner.replay_buffer.posterior_cache
+  assert not target.cfg.store_compact_cov and not cache.store_compact_cov
+  assert cache.storage["posterior_mean"].shape[-1] == 76
+  assert cache.storage["posterior_sqrt_tril"].shape[-1] == 2485
+
+
 @pytest.mark.parametrize("target_stride", [1, 4])
 def test_fresh_restore_reuses_matching_allocations_and_releases_superseded_cache(
   target_stride,
@@ -355,7 +409,7 @@ def test_fresh_restore_reuses_matching_allocations_and_releases_superseded_cache
     assert old_cache() is None and old_cov() is None
     assert cache.storage_bytes()["posterior_storage_bytes"] == cache.sequences.nbytes
     target.runner.step()
-    assert cache.storage["posterior_sqrt_tril"].shape == (2, 8, 2485)
+    assert cache.storage["posterior_sqrt_tril"].shape == (2, 8, 45)
     assert cache.storage_bytes()["posterior_storage_bytes"] > cache.sequences.nbytes
 
 
@@ -396,7 +450,9 @@ def test_populated_restore_preserves_old_replay_on_failure_and_clears_it_on_succ
 
 def test_physical_heads_remain_diagnostic_even_when_unsaved_and_expire_with_raw_frames():
   runner = _collection_runner("full")
-  runner.replay_buffer.enable_posterior_cache(2, 5)
+  runner.replay_buffer.posterior_cache = runner.prepare_posterior_cache(
+    runner.replay_buffer, 2, True
+  )
   stochastic, _, _ = setup_env("B")
   runner._dynamics = runner.wm_env.dynamics = runner._wm.dynamics = stochastic.dynamics
   runner.cfg.process_noise = stochastic.dynamics.process_noise_config

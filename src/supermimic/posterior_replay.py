@@ -1,28 +1,25 @@
 """Sparse Q[t|t] storage and exact causal histories across replay overwrites."""
 
+from dataclasses import replace
 from functools import cached_property
 
 import torch
 from tensordict import TensorDict
 
 from supermimic.belief import BeliefState
-from supermimic.utils.lie_state import LieState
+from supermimic.estimator_inputs import GaussianMeasurementConfig
+from supermimic.utils.lie_state import LieState, restore_rotation_precision
+from supermimic.utils.validation import validate_rotation
 
 POSTERIOR_REPLAY_VERSION = "se3_body_posterior_sqrt_tril_f32_v3"
+COMPACT_POSTERIOR_REPLAY_VERSION = "se3_body_rpv_posterior_sqrt_tril_f32_v1"
 
 
-def pack_mean(mean):
-  return torch.cat(
-    (
-      mean.rotation.flatten(-2),
-      mean.position,
-      mean.velocity,
-      mean.omega,
-      mean.joint_pos,
-      mean.joint_vel,
-    ),
-    -1,
-  )
+def pack_mean(mean, *, rpv_only=False):
+  parts = (mean.rotation.flatten(-2), mean.position, mean.velocity)
+  if not rpv_only:
+    parts += (mean.omega, mean.joint_pos, mean.joint_vel)
+  return torch.cat(parts, -1)
 
 
 def unpack_mean(mean):
@@ -38,9 +35,11 @@ def unpack_mean(mean):
   )
 
 
-def pack_belief(belief):
-  packed = pack_mean(belief.mean)
-  rows, cols = torch.tril_indices(70, 70, device=packed.device)
+def pack_belief(belief, *, rpv_only=False):
+  packed = pack_mean(belief.mean, rpv_only=rpv_only)
+  # The leading block of a lower triangular square root factors the RPV marginal.
+  dim = 9 if rpv_only else 70
+  rows, cols = torch.tril_indices(dim, dim, device=packed.device)
   return packed.detach().to(torch.float32).clone(), belief.covariance_sqrt[
     ..., rows, cols
   ].detach().to(torch.float32).clone()
@@ -61,9 +60,46 @@ class PosteriorReplay:
     if type(history_length) is not int or history_length < 1:
       raise ValueError("history_length must be positive")
 
-  def __init__(self, replay, stride, history_length):
+  def __init__(
+    self,
+    replay,
+    stride,
+    history_length,
+    *,
+    store_compact_cov,
+    default_joint_pos=None,
+    measurement_config=None,
+  ):
     self.validate_config(replay.buffer_size, stride, history_length)
     self.stride, self.history_length = stride, history_length
+    self.store_compact_cov = store_compact_cov
+    self.state_dtype = replay._storage["state"].dtype
+    self.default_joint_pos = None
+    self.measurement_config = measurement_config if store_compact_cov else None
+    self.measurement_std = None
+    if store_compact_cov:
+      if (
+        not isinstance(measurement_config, GaussianMeasurementConfig)
+        or not isinstance(default_joint_pos, torch.Tensor)
+        or not default_joint_pos.is_floating_point()
+        or default_joint_pos.shape != (29,)
+      ):
+        raise ValueError(
+          "Compact replay requires measurement calibration and 29 joint offsets"
+        )
+      self.default_joint_pos = default_joint_pos.detach().to(
+        device=replay.device, dtype=self.state_dtype, copy=True
+      )
+      self.measurement_std = measurement_config.standard_deviations(
+        29, device=replay.device, dtype=self.state_dtype
+      )[3:]
+      if not (
+        self.default_joint_pos.isfinite().all()
+        & self.measurement_std.isfinite().all()
+        & (self.measurement_std > 0).all()
+      ):
+        raise ValueError("Invalid compact replay measurement calibration")
+    self.mean_dim, self.tril_dim = (15, 45) if store_compact_cov else (76, 2485)
     self.capacity = (replay.buffer_size + stride - 1) // stride
     e, c, device = replay.num_envs, self.capacity, replay.device
     self.sequences = torch.full((c,), -1, dtype=torch.long, device=device)
@@ -95,9 +131,11 @@ class PosteriorReplay:
     e, c, device = self.boundary.batch_size[0], self.capacity, self.sequences.device
     return TensorDict(
       {
-        "posterior_mean": torch.zeros(e, c, 76, device=device, dtype=torch.float32),
+        "posterior_mean": torch.zeros(
+          e, c, self.mean_dim, device=device, dtype=torch.float32
+        ),
         "posterior_sqrt_tril": torch.zeros(
-          e, c, 2485, device=device, dtype=torch.float32
+          e, c, self.tril_dim, device=device, dtype=torch.float32
         ),
         "posterior_revision": torch.full((e, c), -1, dtype=torch.long, device=device),
       },
@@ -112,7 +150,7 @@ class PosteriorReplay:
       raise ValueError("Posterior source revision must be a nonnegative integer")
     if belief.covariance_sqrt.shape != (replay.num_envs, 70, 70):
       raise ValueError("Posterior batch must match replay environments")
-    mean, lower = pack_belief(belief)
+    mean, lower = pack_belief(belief, rpv_only=self.store_compact_cov)
     _ = self.storage
     return mean, lower, revision
 
@@ -122,7 +160,10 @@ class PosteriorReplay:
       if posterior is None:
         raise ValueError("Saved replay frames require a captured posterior")
       mean, lower, revision = posterior
-      if mean.shape != (replay.num_envs, 76) or lower.shape != (replay.num_envs, 2485):
+      if mean.shape != (replay.num_envs, self.mean_dim) or lower.shape != (
+        replay.num_envs,
+        self.tril_dim,
+      ):
         raise ValueError("Invalid packed posterior shape")
     elif posterior is not None:
       raise ValueError("Posterior supplied outside the global save stride")
@@ -234,6 +275,45 @@ class PosteriorReplay:
       return index
     return index[matches]
 
+  def matches_calibration(self, default_joint_pos, measurement_config):
+    return (
+      self.default_joint_pos is not None
+      and self.measurement_config == measurement_config
+      and isinstance(default_joint_pos, torch.Tensor)
+      and default_joint_pos.is_floating_point()
+      and self.default_joint_pos.equal(default_joint_pos.to(self.default_joint_pos))
+    )
+
+  def read_belief(self, rows, pslots, obs):
+    dtype = self.state_dtype
+    mean = self.storage["posterior_mean"][rows, pslots]
+    lower = self.storage["posterior_sqrt_tril"][rows, pslots]
+    if not self.store_compact_cov:
+      return unpack_belief(mean, lower, dtype=dtype)
+
+    assert self.default_joint_pos is not None and self.measurement_std is not None
+    # obs is the recorded anchor frame: gravity, body gyro, relative q, qdot, action.
+    obs = obs.to(dtype)
+    stored_dtype = mean.dtype
+    mean = torch.cat(
+      (
+        mean.to(dtype),
+        obs[..., 3:6],
+        obs[..., 6:35] + self.default_joint_pos,
+        obs[..., 35:64],
+      ),
+      -1,
+    )
+    state = unpack_mean(mean)
+    if torch.finfo(dtype).eps < torch.finfo(stored_dtype).eps:
+      validate_rotation(state.rotation.to(stored_dtype))
+      state = replace(state, rotation=restore_rotation_precision(state.rotation))
+    factor = mean.new_zeros(*mean.shape[:-1], 70, 70)
+    i, j = torch.tril_indices(9, 9, device=mean.device)
+    factor[..., i, j] = lower.to(dtype)
+    factor.diagonal(dim1=-2, dim2=-1)[..., 9:] = self.measurement_std
+    return BeliefState(state, covariance_sqrt=factor)
+
   def read(self, replay, keys=None, *, locations=None, include_belief=True):
     rows, slots, pslots = self.lookup(replay, keys) if locations is None else locations
     batch = replay._storage[rows, slots].detach().clone()
@@ -245,11 +325,7 @@ class PosteriorReplay:
       rows, pslots
     ].clone()
     batch["insert_sequence"] = self.sequences[pslots].clone()
-    belief = unpack_belief(
-      self.storage["posterior_mean"][rows, pslots],
-      self.storage["posterior_sqrt_tril"][rows, pslots],
-      dtype=batch["state"].dtype,
-    )
+    belief = self.read_belief(rows, pslots, batch["actor_obs"])
     return batch, belief
 
   def history(self, replay, rows, slots):

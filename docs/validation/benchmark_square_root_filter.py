@@ -148,7 +148,9 @@ else:
       runner = SuperMimicRunner(
         env, rcfg, "SuperMimic-GenCoord-G1", device=device, compile_eit=True
       )
-      runner.replay_buffer.enable_posterior_cache(1, runner.cfg.history_length)
+      runner.replay_buffer.posterior_cache = runner.prepare_posterior_cache(
+        runner.replay_buffer, 1, True
+      )
       runner.configure_belief_filter()
       runner.reset_collection()
       for _ in range(4):

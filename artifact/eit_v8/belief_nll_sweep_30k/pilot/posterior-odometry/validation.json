@@ -1,0 +1,21 @@
+{
+  "study_identity": "582fc8fceabe85e2cc203da5a268a9899ba9e3cb9809509ae73c5012c77e9a32",
+  "episodes": 40,
+  "control_frames": 1280,
+  "frequencies": [
+    0,
+    0.5,
+    2,
+    5
+  ],
+  "pilot": true,
+  "age_bin_lower_s": [
+    0.0,
+    0.1,
+    0.2,
+    0.5,
+    1.0,
+    2.0
+  ],
+  "terminal": "post-action proprioception only"
+}

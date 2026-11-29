@@ -175,6 +175,12 @@ def main():
     default=1,
     help="Save Q[t|t] every S collection steps; resume uses saved stride",
   )
+  parser.add_argument(
+    "--store-compact-cov",
+    action=argparse.BooleanOptionalAction,
+    default=EITTrainingCfg.store_compact_cov,
+    help="Cache only the RPV posterior and reconstruct other coordinates from the sampled observation",
+  )
   add_model_fit_args(parser)
   validation = parser.add_argument_group("world model online validation")
   validation.add_argument(
@@ -388,6 +394,7 @@ def main():
       validation_stride=args.validation_stride,
       validation_batch_size=args.validation_batch_size,
       posterior_save_stride=args.posterior_save_stride,
+      store_compact_cov=args.store_compact_cov,
       lambda_nll=args.lambda_nll,
       cov_fit_transition_jacobian_grad=args.cov_fit_transition_jacobian_grad,
       cov_num_windows=args.cov_num_windows,

@@ -64,7 +64,7 @@ def _training_args(settings: dict) -> list[str]:
     if name == "max_episode_steps" and (type(value) is not int or value < 1):
       raise ValueError("training.max_episode_steps must be a positive integer")
     flag = "--" + name.replace("_", "-")
-    if name in JACOBIAN_GRAD_OPTIONS:
+    if name == "store_compact_cov" or name in JACOBIAN_GRAD_OPTIONS:
       if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
       args.append(flag if value else "--no-" + name.replace("_", "-"))

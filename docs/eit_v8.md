@@ -99,11 +99,11 @@ heading_valid,t = (f > 0) and
 | `episode_id`、`time_index` | 轨迹身份与 episode 内控制步编号 | 确认历史连续性、reset 边界和 posterior 所属帧 |
 | `motion_time`、参考对齐 | motion clip 中的参考帧及 episode 固定对齐 | 恢复与采集一致的参考坐标系，构造当前和未来参考 |
 | 真值 `state`、执行 `action`、ξ、终止标记 | 真实转移及其边界 | 拟合 world model、构造想象起点与 privileged critic 信息 |
-| 完整 posterior 与模型 revision | 选动作前的均值、协方差平方根及来源模型标识 | 直接恢复策略起点的 belief，保留历史测量造成的相关性 |
+| posterior 与模型 revision | 选动作前的均值、协方差平方根及来源模型标识 | 恢复策略起点和协方差训练窗口的起始 belief |
 
 传感帧、跟踪误差和航向记录逐帧保存。较大的 posterior 按 `posterior_save_stride` 保存；当前 v8 配置为 `1`，即每帧都保存。若设为 `s>1`，实现按全局 replay 插入序号每隔 `s` 次保存一批环境的 posterior；策略起点从仍保留有效 posterior 的帧中选择。历史帧仍按每个控制步恢复，不会变成间隔 `s` 步的历史；world model 的真实转移采样也不因此降频。
 
-Posterior 使用完整状态：均值以 76 个浮点数保存，其中旋转使用 3×3 矩阵；70 维局部误差的协方差写为 `P = L Lᵀ`，保存下三角平方根 `L` 的 2485 个元素，均采用 float32。belief actor 的不确定性输入仅涉及 9 维跟踪误差空间，后续滤波仍需要完整状态和交叉相关性，所以 replay 保留完整平方根，而不是仅保存 9 维边缘块。
+`[training].store_compact_cov` 默认为 `true`。每个采样点保存旋转矩阵、位置和机体线速度的 15 个均值分量，以及 9 维 RPV 边缘协方差平方根的 45 个下三角元素，均为 float32。协方差训练和策略训练从起点帧的 `actor_obs` 取机体角速度、相对关节角和关节角速度。相对关节角加上默认关节角得到绝对关节角。这 61 维的方差为各自配置的测量标准差的平方，和其他坐标的交叉协方差为零。设为 `false` 时，每帧保存完整的 76 个均值分量和 2,485 个平方根元素，读取时原样恢复。续训沿用 checkpoint 中的模式，缺少该字段的旧 checkpoint 使用完整模式。
 
 **历史误差保持当时的值。** 设 `f[t] = concat(actor_obs[t], tracking_error[t])`，actor history 为：
 
@@ -123,7 +123,7 @@ episode 开头不足五帧时，重复完整首帧。例如 `t=0` 的历史为 `
 
 这避免了把一次航向包当作多次独立观测。重复融合会让滤波器对同一份信息过度确信，并可能继续拉动均值；保持包、噪声、posterior 和 replay 提交的一致性，才能让策略起点对应实际采集时的信息。
 
-**从 replay 进入想象。** mean/belief 直接恢复起点 `t` 保存的完整 `b[t|t]` 和五帧历史，不重放过去的滤波过程，也不再次融合起点的本体或航向测量。GT 恢复自己的五帧历史及真值起点，想象分支直接推进动力学，不需要解包或推进滤波 posterior。之后每一步的顺序为：
+**从 replay 进入想象。** mean/belief 按配置恢复起点 `t` 的 belief 和五帧历史，不重放过去的滤波过程，也不再次融合起点的本体或航向测量。GT 恢复自己的五帧历史及真值起点，想象分支直接推进动力学，不需要解包或推进滤波 posterior。之后每一步的顺序为：
 
 ```text
 当前 history → actor → 执行动作 → world model 推进想象真值状态

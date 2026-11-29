@@ -28,9 +28,21 @@ def frame(step, num_envs=3):
   )
 
 
-@pytest.mark.parametrize("field", ["state", "action", "sim_ctx"])
+@pytest.mark.parametrize(
+  "field,channel",
+  [
+    ("state", 0),
+    ("action", 0),
+    ("sim_ctx", 0),
+    ("actor_obs", 3),
+    ("actor_obs", 6),
+    ("actor_obs", 63),
+  ],
+)
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 1e100])
-def test_invalid_insert_preserves_ring_posterior_index_and_retry_token(field, bad):
+def test_invalid_insert_preserves_ring_posterior_index_and_retry_token(
+  field, channel, bad
+):
   replay = replay_fixture(4, 2, 3)
   cache = replay.posterior_cache
   b = belief()
@@ -45,7 +57,7 @@ def test_invalid_insert_preserves_ring_posterior_index_and_retry_token(field, ba
   token = object()
   candidate = frame(4)
   candidate[field] = candidate[field].double()
-  candidate[field][1, 0] = bad
+  candidate[field][1, channel] = bad
   posterior = cache.capture(replay, b, 1)
   with pytest.raises(ValueError, match=f"Non-finite replay {field}"):
     replay.insert(candidate, token=token, posterior=posterior)

@@ -406,6 +406,40 @@ def test_real_runner_failure_before_action_retries_and_keeps_model_snapshot(
   assert runner.replay_buffer.num_transitions == 2  # One batched record per step.
 
 
+def test_physical_joint_calibration_checked_on_binding_only(monkeypatch):
+  runner = _runner()
+  env, _, prior = setup_env()
+  runner.cfg.process_noise = env.dynamics.process_noise_config
+  runner._dynamics = env.dynamics
+  real, _ = runner.configure_belief_filter(FixedBeliefPrior(prior))
+  runner._episode_id = torch.arange(BATCH)
+  runner._time_index = torch.zeros_like(runner._episode_id)
+  equal = torch.equal
+  comparisons = []
+
+  def track(left, right):
+    if right is runner._representation._default_joint_pos:
+      comparisons.append(left)
+    return equal(left, right)
+
+  monkeypatch.setattr(torch, "equal", track)
+  runner.posterior_provider = real
+  _build_current(runner)
+  _build_current(runner)
+  assert len(comparisons) == 1
+  mismatch = BeliefProvider(
+    LieBeliefFilter(
+      runner._dynamics,
+      real.estimator.measurement_config,
+      real.estimator.default_joint_pos + 1,
+    ),
+    differentiable=False,
+  )
+  with pytest.raises(ValueError, match="joint calibration"):
+    runner.posterior_provider = mismatch
+  assert runner.posterior_provider is real
+
+
 @pytest.mark.parametrize("change", ["model", "context"])
 def test_cached_collector_posterior_checks_version_and_context(change):
   runner = _runner()

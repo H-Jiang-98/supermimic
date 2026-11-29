@@ -30,6 +30,7 @@ sampling_mode = "return"
 log_interval = 10
 save_interval = 1000
 posterior_save_stride = 1
+store_compact_cov = true # 仅缓存 R、p、v 后验；设为 false 保存完整后验。
 
 mean_lr = 2e-4
 mean_updates = 10

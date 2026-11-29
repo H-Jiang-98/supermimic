@@ -103,8 +103,8 @@ posterior:  L_post = root([J @ (L_pred - K @ U), (J @ K) * sensor_std])
 `True` 仍提供完整诊断。旧 rank/jitter/retry 诊断已删除。
 在线 episode/reset 控制和公开 actor/critic 输入校验继续保留；训练专用张量路径见 [训练实现](eit_training.md)。
 
-Replay 使用 `incremental_posterior_sqrt_tril_f32_v2`，保存 2485 个 float32
-因子元素，恢复时无需分解。Provider 使用 `right_local_sqrt_provider_v4`。
+Replay 默认保存 RPV 边缘协方差的 45 个 float32 下三角因子元素。设置
+`store_compact_cov = false` 时保存完整因子的 2,485 个元素。两种模式均直接恢复平方根。Provider 使用 `right_local_sqrt_provider_v4`。
 旧 replay/provider 状态不能恢复；旧模型和策略权重可加载，导入时转换旧 filter
 配置，保留网络输入布局。离线完整协方差诊断记录保持原格式。
 

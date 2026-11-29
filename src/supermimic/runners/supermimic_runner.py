@@ -564,6 +564,7 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
   cfg: CfgT
   replay_mode: Literal["full", "model"] = "full"
   posterior_save_stride: int | None = None
+  store_compact_cov: bool = True
   compile_eit: bool = False
 
   def __init__(
@@ -761,6 +762,22 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
       )
     )
 
+  def prepare_posterior_cache(
+    self, replay: ReplayBuffer, stride: int, store_compact_cov: bool
+  ):
+    inputs = getattr(self.cfg, "estimator_inputs", None)
+    return replay.prepare_posterior_cache(
+      stride,
+      self.cfg.history_length,
+      store_compact_cov=store_compact_cov,
+      default_joint_pos=self._representation._default_joint_pos
+      if store_compact_cov
+      else None,
+      measurement_config=inputs.measurement_noise
+      if store_compact_cov and inputs is not None
+      else None,
+    )
+
   def _make_replay_buffer(self) -> ReplayBuffer:
     replay = ReplayBuffer(
       schema=self._buffer_schema(),
@@ -772,7 +789,9 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
     )
     stride = getattr(self, "posterior_save_stride", None)
     if stride is not None:
-      replay.enable_posterior_cache(stride, self.cfg.history_length)
+      replay.posterior_cache = self.prepare_posterior_cache(
+        replay, stride, self.store_compact_cov
+      )
     return replay
 
   def _buffer_schema(self) -> dict[str, FieldSpec]:
@@ -1033,12 +1052,62 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         "Collection and imagination require independent belief provider state"
       )
     self.compile_eit = compile_eit
-    self.posterior_provider = posterior_provider
+    self._posterior_provider = None
     self.imagined_posterior_provider = imagined_posterior_provider
     self.replay_mode = replay_mode
     self._current_posterior: PosteriorInput | None = None
     self._posterior_ready = False
     super().__init__(*args, **kwargs)
+    self.posterior_provider = posterior_provider
+
+  @property
+  def posterior_provider(self):
+    return self._posterior_provider
+
+  def _check_collection_provider(self, provider: BeliefProvider):
+    inputs = self.cfg.estimator_inputs
+    if (
+      inputs is None
+      or provider.estimator.dynamics is not self._dynamics
+      or provider.estimator.measurement_config != inputs.measurement_noise
+      or provider.differentiable
+    ):
+      raise ValueError(
+        "Collection provider must use this model/measurement and detached state"
+      )
+
+  @posterior_provider.setter
+  def posterior_provider(self, provider):
+    if isinstance(provider, BeliefProvider):
+      self._check_collection_provider(provider)
+      estimator = provider.estimator
+      if not torch.equal(
+        estimator.default_joint_pos,
+        cast(torch.Tensor, self._representation._default_joint_pos),
+      ):
+        raise ValueError(
+          "Collection provider joint calibration differs from the representation"
+        )
+      replay = getattr(self, "replay_buffer", None)
+      cache = replay.posterior_cache if replay is not None else None
+      if (
+        replay is not None
+        and cache is not None
+        and cache.store_compact_cov
+        and not cache.matches_calibration(
+          estimator.default_joint_pos, estimator.measurement_config
+        )
+      ):
+        if replay.insert_count:
+          raise ValueError("Cannot change compact replay calibration after collection")
+        replay.enable_posterior_cache(
+          cache.stride,
+          cache.history_length,
+          store_compact_cov=True,
+          default_joint_pos=estimator.default_joint_pos,
+          measurement_config=estimator.measurement_config,
+        )
+    self._posterior_provider = provider
 
   def configure_belief_filter(
     self, prior_factory=None, config: FilterConfig | None = None
@@ -1063,9 +1132,9 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       config=self._wm.filter_config,
       compile_kernels=self.compile_eit,
     )
-    incremental = (
-      getattr(getattr(self, "replay_buffer", None), "posterior_cache", None) is not None
-    )
+    replay = getattr(self, "replay_buffer", None)
+    cache = getattr(replay, "posterior_cache", None)
+    incremental = cache is not None
     self.posterior_provider = BeliefProvider(
       estimator,
       prior_factory,
@@ -1194,18 +1263,7 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
           self._v8_gt_noise = self.collection_observations.gt_noise(truth.position)
       if isinstance(self.posterior_provider, BeliefProvider):
         provider = self.posterior_provider
-        estimator = provider.estimator
-        if (
-          estimator.dynamics is not self._dynamics
-          or estimator.measurement_config != inputs.measurement_noise
-          or not torch.equal(
-            estimator.default_joint_pos, self._representation._default_joint_pos
-          )
-          or provider.differentiable
-        ):
-          raise ValueError(
-            "Collection provider must use this model/measurement and detached state"
-          )
+        self._check_collection_provider(provider)
         if posterior is not None:
           raise ValueError("A live belief provider requires a keyed posterior")
         current = provider.lookup(self._episode_id, self._time_index, sim_ctx)

@@ -9,11 +9,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from supermimic.estimator_inputs import GaussianMeasurementConfig
 from supermimic.learners.covariance_windows import (
   _heading_rows,
   covariance_phase,
   posterior_nll,
 )
+from supermimic.posterior_replay import pack_mean
 from supermimic.runners.eit_training import saved_loop_config
 from supermimic.scripts.launch_eit import plan
 from supermimic.utils.lie_state import LieState
@@ -36,6 +38,19 @@ def collected(weight=1, stride=1):
   for _ in range(5):
     loop.run_step()
   return loop
+
+
+def test_policy_validates_start_once_across_samples_and_microbatches():
+  loop = collected()
+  policy, env = loop.policy, loop.runner.wm_env
+  policy.cfg = replace(policy.cfg, num_samples=2, microbatch_size=1)
+  with env.readonly_policy_motion():
+    starts = policy.sample_starts()
+    with patch.object(
+      env, "validate_policy_start", wraps=env.validate_policy_start
+    ) as validate:
+      policy.update_from(starts, *policy.draw_noises(starts))
+    validate.assert_called_once_with(starts)
 
 
 def test_lambda_launch_and_compatibility(tmp_path):
@@ -147,6 +162,64 @@ def test_covariance_jacobian_switch_preserves_scores_and_noise_head_gradients():
     outputs.append((logs, gradients))
   assert outputs[0][0] == pytest.approx(outputs[1][0])
   assert not torch.equal(outputs[0][1], outputs[1][1])
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_policy_and_covariance_window_restore_the_same_anchor(compact):
+  loop = v8_training(buffer_size=4)
+  runner = loop.runner
+  replay = runner.replay_buffer
+  replay.enable_posterior_cache(2, runner.cfg.history_length, store_compact_cov=compact)
+  # Give each observed channel a distinct noise level and a nonzero joint offset.
+  noise = GaussianMeasurementConfig(
+    angular_velocity_std=0.13, joint_position_std=0.02, joint_velocity_std=0.37
+  )
+  joint_offset = torch.linspace(-0.4, 0.4, 29, dtype=torch.float64)
+  runner._representation._default_joint_pos = joint_offset
+  runner._representation.configure_estimator_measurement(noise)
+  runner.cfg.estimator_inputs = replace(
+    runner.cfg.estimator_inputs, measurement_noise=noise
+  )
+  runner.wm_env.estimator_input_config = runner.cfg.estimator_inputs
+  loop.refresh_collection()
+  for _ in range(5):
+    runner.step()
+  source = runner.posterior_provider.state.belief.detach().clone()
+  runner.step()
+  # t=4 now occupies main slot 0. Give its recorded sensors distinct values
+  # from truth and from both neighbouring frames, independently for each row.
+  sensors = replay._storage["actor_obs"][:, 0, 3:64]
+  sensors.add_(torch.arange(1, 123, dtype=sensors.dtype).reshape_as(sensors) * 0.01)
+  # Read duplicate and reordered environments.
+  rows = torch.tensor([1, 0, 1])
+  times = torch.full_like(rows, 4)
+  starts = torch.stack((rows, torch.zeros_like(rows)), -1)
+  frames, anchor = replay.covariance_windows(starts, 1)
+  policy = runner.wm_env.prepare_policy_starts(rows, times).belief
+  assert torch.equal(pack_mean(policy.mean), pack_mean(anchor.mean))
+  assert torch.equal(policy.covariance_sqrt, anchor.covariance_sqrt)
+  expected = source.index(rows)
+  saved_mean = pack_mean(expected.mean.to(torch.float32).to(torch.float64))
+  saved_factor = expected.covariance_sqrt.float().double()
+  cache = replay.posterior_cache
+  assert cache.storage["posterior_mean"].shape == (2, 2, 15 if compact else 76)
+  assert cache.storage["posterior_sqrt_tril"].shape == (2, 2, 45 if compact else 2485)
+  if compact:
+    obs = frames["actor_obs"][:, 0]
+    assert torch.equal(pack_mean(anchor.mean)[:, :15], saved_mean[:, :15])
+    assert torch.equal(anchor.mean.omega, obs[:, 3:6])
+    assert torch.equal(anchor.mean.joint_pos, obs[:, 6:35] + joint_offset)
+    assert torch.equal(anchor.mean.joint_vel, obs[:, 35:64])
+    factor = torch.zeros_like(saved_factor)
+    factor[:, :9, :9] = saved_factor[:, :9, :9]
+    factor.diagonal(dim1=-2, dim2=-1)[:, 9:] = noise.standard_deviations(
+      29, dtype=obs.dtype
+    )[3:]
+    assert torch.equal(anchor.covariance_sqrt, factor)
+    assert saved_factor[:, 9:, :9].count_nonzero() > 0
+  else:
+    assert torch.equal(pack_mean(anchor.mean), saved_mean)
+    assert torch.equal(anchor.covariance_sqrt, saved_factor)
 
 
 def test_rpv9_score_matches_filter_with_sparse_heading():

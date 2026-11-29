@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import math
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import torch
 from torch import nn
@@ -20,6 +20,7 @@ from supermimic.imagined_rollout import (
   imagine_step,
   observe,
   prepare_rollout,
+  prepare_validated_rollout,
 )
 from supermimic.learners.eit_policy_graph import CapturedPolicyUpdate
 from supermimic.learners.learner_utils import (
@@ -625,7 +626,8 @@ class BeliefActorCriticPolicyLearner:
           raise ValueError("Invalid policy GT noise")
       if self._uses_tensor_rollout:
         # Preparation and input checks run before any captured optimizer step.
-        self.wm_env.validate_policy_start(starts)
+        batch, belief = self.wm_env.validate_policy_start(starts)
+        starts = replace(starts, batch=batch, belief=belief)
         if self._actor_with_aux is None:
           raise TypeError("Belief training actor requires forward_with_aux")
       count = len(starts) * self.cfg.num_samples
@@ -659,7 +661,8 @@ class BeliefActorCriticPolicyLearner:
   def _update_from_eager(self, starts, process_noise, measurement_noise, gt_noise=None):
     timer = StreamTimer(next(self.actor.parameters()).device)
     cfg, env = self.cfg, self.wm_env
-    starts = starts.repeat_interleave(cfg.num_samples)
+    if cfg.num_samples > 1:
+      starts = starts.repeat_interleave(cfg.num_samples)
     process_noise = process_noise.detach().flatten(1, 2)
     measurement_noise = measurement_noise.detach().flatten(1, 2)
     if gt_noise is not None:
@@ -687,12 +690,11 @@ class BeliefActorCriticPolicyLearner:
             with timer.measure("policy_prepare_seconds"):
               prepared = None
               if self._uses_tensor_rollout:
-                prepared = prepare_rollout(
+                prepared = prepare_validated_rollout(
                   env,
-                  batch,
+                  batch.batch,
+                  batch.belief,
                   cfg.horizon,
-                  process_noise[:, selected],
-                  measurement_noise[:, selected],
                   gt_noise[:, selected] if gt_noise is not None else None,
                 )
             with timer.measure("policy_backward_seconds"):
@@ -785,7 +787,8 @@ class BeliefActorCriticPolicyLearner:
         module.eval().requires_grad_(False)
         module.zero_grad(set_to_none=True)
       with timer.measure("policy_prepare_seconds"):
-        starts = starts.repeat_interleave(cfg.num_samples)
+        if cfg.num_samples > 1:
+          starts = starts.repeat_interleave(cfg.num_samples)
         process_noise = process_noise.detach().flatten(1, 2)
         measurement_noise = measurement_noise.detach().flatten(1, 2)
         if gt_noise is not None:
@@ -794,13 +797,13 @@ class BeliefActorCriticPolicyLearner:
         prepared = []
         for offset in range(0, count, cfg.microbatch_size):
           selected = slice(offset, offset + cfg.microbatch_size)
+          batch = starts.index(selected)
           prepared.append(
-            prepare_rollout(
+            prepare_validated_rollout(
               env,
-              starts.index(selected),
+              batch.batch,
+              batch.belief,
               cfg.horizon,
-              process_noise[:, selected],
-              measurement_noise[:, selected],
               gt_noise[:, selected] if gt_noise is not None else None,
             )
           )

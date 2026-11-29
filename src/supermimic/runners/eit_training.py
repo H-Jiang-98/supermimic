@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
@@ -32,7 +33,7 @@ from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator_inputs import (
   EITInputConfig,
   EpisodeAlignment,
-  build_actor_critic_goals,
+  build_actor_critic_goals_kernel,
 )
 from supermimic.learners.belief_policy_learner import (
   BeliefActorCriticPolicyLearner,
@@ -42,8 +43,8 @@ from supermimic.learners.belief_policy_learner import (
 from supermimic.local_control import privileged_goal
 from supermimic.models import _CudaGraphNormalization
 from supermimic.posterior_replay import (
+  COMPACT_POSTERIOR_REPLAY_VERSION,
   POSTERIOR_REPLAY_VERSION,
-  unpack_belief,
 )
 from supermimic.representations import GenCoordRepresentation
 from supermimic.runners.belief_training import (
@@ -68,7 +69,7 @@ from supermimic.runners.supermimic_runner import (
 )
 from supermimic.utils.lie_state import LieState
 from supermimic.utils.profiling import PhaseTimer, StreamTimer, runtime_metadata
-from supermimic.utils.validation import validate_rotation
+from supermimic.utils.validation import raise_if_invalid, rotation_valid
 from supermimic.utils.wandb_artifacts import log_model_artifact
 
 # The checkpoint rename commits a prepared set. A process interrupted during the
@@ -115,8 +116,11 @@ class EITTrainingCfg:
   cov_validation_horizon: int = 16
   cov_fit_transition_jacobian_grad: bool = True
   max_episode_steps: int = 500
+  store_compact_cov: bool = True
 
   def __post_init__(self):
+    if type(self.store_compact_cov) is not bool:
+      raise ValueError("store_compact_cov must be boolean")
     if type(self.cov_fit_transition_jacobian_grad) is not bool:
       raise ValueError("cov_fit_transition_jacobian_grad must be boolean")
     if self.lambda_nll is not None and (
@@ -155,6 +159,8 @@ def saved_loop_config(checkpoint: dict) -> dict:
   config.setdefault("cov_fit_transition_jacobian_grad", True)
   # Historical training timeout was ten seconds at 50 Hz.
   config.setdefault("max_episode_steps", 500)
+  # Checkpoints predating compact replay trained from the full posterior.
+  config.setdefault("store_compact_cov", False)
   return config
 
 
@@ -230,10 +236,11 @@ class EITTraining(BeliefModelTraining):
         and runner.cfg.buffer_size <= self.cfg.cov_horizon
       ):
         raise ValueError("buffer_size must cover the covariance horizon plus one frame")
-    runner.replay_buffer.enable_posterior_cache(
-      self.cfg.posterior_save_stride, runner.cfg.history_length
+    runner.replay_buffer.posterior_cache = runner.prepare_posterior_cache(
+      runner.replay_buffer, self.cfg.posterior_save_stride, self.cfg.store_compact_cov
     )
     runner.posterior_save_stride = self.cfg.posterior_save_stride
+    runner.store_compact_cov = self.cfg.store_compact_cov
     self.continuous_collection = True
     actor = runner.policy_learner.actor
     actor.requires_grad_(True)
@@ -342,32 +349,14 @@ class EITTraining(BeliefModelTraining):
     count = len(fresh_locations[0])
     saved = cache.saved_ordinals(replay)
     available = replay.num_envs * len(saved)
-    # Each collection step writes the same model revision to every environment.
-    min_gap = max_gap = 0
-    mean_gap = 0.0
-    if saved:
-      pslots = (
-        torch.arange(saved.start, saved.stop, device=replay.device) % cache.capacity
-      )
-      gaps = (
-        self.runner._dynamics.model_revision
-        - cache.storage["posterior_revision"][0, pslots]
-      )
-      min_gap, max_gap = (int(value) for value in gaps.aminmax())
-      mean_gap = float(gaps.float().mean())
-    self._cache_budget = {
+    # Preserve the pre-fit revision. No replay slots change during the ensuing updates.
+    self._normalization_revision = self.runner._dynamics.model_revision
+    self._cache_counts = {
       "posterior_save_stride": cache.stride,
+      "store_compact_cov": cache.store_compact_cov,
       "effective_posterior_count": available,
       "available_policy_starts": available,
       "normalization_samples": count,
-      "posterior_revision_gap_min": min_gap,
-      "posterior_revision_gap_max": max_gap,
-      "posterior_revision_gap_mean": mean_gap,
-      **cache.storage_bytes(),
-      "episode_head_storage_bytes": replay.episode_head_storage_bytes,
-      "main_replay_storage_bytes": sum(
-        t.numel() * t.element_size() for t in replay._storage.values()
-      ),
     }
     if not count:
       return starts
@@ -397,19 +386,19 @@ class EITTraining(BeliefModelTraining):
         posterior = (
           None
           if env.unfiltered_policy or self.inputs.v8
-          else unpack_belief(
-            cache.storage["posterior_mean"][rows, pslots],
-            cache.storage["posterior_sqrt_tril"][rows, pslots],
-            dtype=batch["state"].dtype,
+          else cache.read_belief(
+            rows,
+            pslots,
+            batch["actor_obs"],
           ).to_actor_input()
         )
-      values = self._normalization_inputs(batch, posterior)
+      values, invalid = self._normalization_inputs(batch, posterior)
       for module, value in zip(staged, values, strict=True):
         module.update(value)
-      if not torch.stack(
+      invalid["Non-finite actor or critic normalization statistics"] = ~torch.stack(
         [value.isfinite().all() for module in staged for value in module.buffers()]
-      ).all():
-        raise ValueError("Non-finite actor or critic normalization statistics")
+      ).all()
+      raise_if_invalid(invalid)
       for destination, source in zip(live, staged, strict=True):
         destination.load_state_dict(source.state_dict())
       return starts
@@ -426,17 +415,22 @@ class EITTraining(BeliefModelTraining):
       env.motion,
     )
     times = batch["motion_time"]
-    if ((times < 0) | (times >= motion.motion_ends[-1])).any():
-      raise ValueError("Invalid normalization reference frame")
+    end = motion.motion_ends[-1]
+    invalid = {
+      "Invalid normalization reference frame": ((times < 0) | (times >= end)).any()
+    }
+    # Keep the lookup in bounds while all input and staged-stat checks run on device.
+    times = times.clamp_min(0).minimum(end - 1)
     state, sensor = batch["state"], batch["actor_obs"]
     alignment = EpisodeAlignment(
       batch["alignment_rotation"], batch["alignment_translation"]
     )
-    validate_rotation(alignment.rotation)
-    if not torch.stack(
+    invalid["Rotation must be a proper orthonormal matrix"] = ~rotation_valid(
+      alignment.rotation
+    ).all()
+    invalid["Non-finite replay input to actor/critic normalization"] = ~torch.stack(
       [v.isfinite().all() for v in (state, sensor, alignment.translation)]
-    ).all():
-      raise ValueError("Non-finite replay input to actor/critic normalization")
+    ).all()
     reference = representation.reference_window(motion, times, alignment)
     aux = representation.extract_aux_state(state)
     rep = representation.represent(state)
@@ -451,10 +445,11 @@ class EITTraining(BeliefModelTraining):
         critic_state_features(truth),
         privileged_goal(truth, reference),
         sensor,
-      )
-    goal, condition, critic_goal = build_actor_critic_goals(
-      env.estimator_input_config, truth, posterior, reference, batch["sim_ctx"]
+      ), invalid
+    goal, condition, critic_goal, invalid_goals = build_actor_critic_goals_kernel(
+      env.estimator_input_config, truth, posterior, reference, None, batch["sim_ctx"]
     )
+    invalid["Non-finite local actor features"] = invalid_goals.any()
     return (
       sensor,
       goal,
@@ -462,7 +457,39 @@ class EITTraining(BeliefModelTraining):
       critic_goal,
       sensor,
       condition[..., :-29],
-    )
+    ), invalid
+
+  @property
+  def _cache_budget(self):
+    counts = self._cache_counts
+    if "posterior_revision_gap_min" not in counts:
+      lo = hi = 0
+      mean = 0.0
+      replay = self.runner.replay_buffer
+      cache = replay.posterior_cache
+      assert cache is not None
+      saved = cache.saved_ordinals(replay)
+      if saved:
+        # Revisions are shared by all environments. Scan only on a reported update.
+        slots = (
+          torch.arange(saved.start, saved.stop, device=replay.device) % cache.capacity
+        )
+        revisions = cast(torch.Tensor, cache.storage["posterior_revision"])
+        gaps = self._normalization_revision - revisions[0, slots]
+        lo, hi = torch.stack(gaps.aminmax()).tolist()
+        mean = gaps.float().mean().item()
+      counts.update(
+        **cache.storage_bytes(),
+        episode_head_storage_bytes=replay.episode_head_storage_bytes,
+        main_replay_storage_bytes=sum(
+          t.numel() * t.element_size()
+          for t in cast(Iterable[torch.Tensor], replay._storage.values())
+        ),
+        posterior_revision_gap_min=lo,
+        posterior_revision_gap_max=hi,
+        posterior_revision_gap_mean=mean,
+      )
+    return counts
 
   def policy_episode_ids(self) -> list[int]:
     """Include all retained episodes, including model validation and singletons."""
@@ -512,7 +539,9 @@ class EITTraining(BeliefModelTraining):
         if self.inputs.v8
         else EIT_POLICY_TRAINING_VERSION
       ),
-      posterior_replay_protocol=POSTERIOR_REPLAY_VERSION,
+      posterior_replay_protocol=COMPACT_POSTERIOR_REPLAY_VERSION
+      if self.cfg.store_compact_cov
+      else POSTERIOR_REPLAY_VERSION,
       model_revision=self.runner._dynamics.model_revision,
       critic=deepcopy(self.policy.critic.checkpoint()),
       policy=deepcopy(self.policy.state_dict()),
@@ -586,16 +615,28 @@ class EITTraining(BeliefModelTraining):
     del candidate_policy, candidate_env, candidate_wm, candidate_actor, candidate_critic
     # The inherited loader preflights model, model optimizer, actor, metadata and
     # RNG before any mutation. All additional EIT components passed above.
+    loop_config = saved_loop_config(state)
     saved_cfg = replace(
-      self.cfg, posterior_save_stride=state["loop_config"]["posterior_save_stride"]
+      self.cfg,
+      posterior_save_stride=loop_config["posterior_save_stride"],
+      store_compact_cov=loop_config["store_compact_cov"],
     )
-    old_cfg, old_stride = self.cfg, self.runner.posterior_save_stride
+    old_cfg = self.cfg
+    old_stride, old_compact = (
+      self.runner.posterior_save_stride,
+      self.runner.store_compact_cov,
+    )
     try:
       self.cfg = saved_cfg
       self.runner.posterior_save_stride = saved_cfg.posterior_save_stride
-      super().load_state_dict(dict(state, loop_config=saved_loop_config(state)))
+      self.runner.store_compact_cov = saved_cfg.store_compact_cov
+      super().load_state_dict(dict(state, loop_config=loop_config))
     except Exception:
-      self.cfg, self.runner.posterior_save_stride = old_cfg, old_stride
+      self.cfg = old_cfg
+      self.runner.posterior_save_stride, self.runner.store_compact_cov = (
+        old_stride,
+        old_compact,
+      )
       raise
     self.policy.critic.load_checkpoint(state["critic"])
     self.policy.load_state_dict(state["policy"])
@@ -747,7 +788,7 @@ class EITTraining(BeliefModelTraining):
       ready = bool(
         len(fit_starts[0])
         and len(fit_starts[2])
-        and self._cache_budget["available_policy_starts"]
+        and self._cache_counts["available_policy_starts"]
       )
       if not ready:
         self.skipped_update_groups += due
@@ -821,7 +862,7 @@ class EITTraining(BeliefModelTraining):
       "critic_steps": self.policy.critic_steps,
       "groups_this_step": len(logs),
       "updates": logs,
-      "normalization_samples": self._cache_budget["normalization_samples"],
+      "normalization_samples": self._cache_counts["normalization_samples"],
       "profiling": {
         "seconds": {**timer.seconds(), **update_seconds, **self._normalization_profile},
         "runtime": runtime_metadata(next(self.actor.parameters()), synchronize=False)
