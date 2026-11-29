@@ -75,6 +75,14 @@ def test_env_setup_can_replace_positional_arguments(tmp_path):
   ]
 
 
+@pytest.mark.parametrize("compact", [True, False])
+def test_posterior_storage_flag_reaches_worker(config, tmp_path, compact):
+  config["training"]["store_compact_cov"] = compact
+  _, _, (_, training) = plan(config, tmp_path)
+  flag = "--store-compact-cov" if compact else "--no-store-compact-cov"
+  assert all(flag in cmd for jobs in training.values() for cmd in jobs)
+
+
 def test_duplicate_implicit_and_explicit_jacobian_defaults(config, tmp_path):
   config["training"]["policy_version"] = "v8"
   base = dict(config["methods"]["belief"], lambda_NLL=1)

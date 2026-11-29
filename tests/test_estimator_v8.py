@@ -28,7 +28,12 @@ from tests.test_estimator_eit_training import training
 
 
 def v8_training(
-  group="belief", buffer_size=4, film_hidden_dims=(128, 64), *, version="v8"
+  group="belief",
+  buffer_size=4,
+  film_hidden_dims=(128, 64),
+  *,
+  version="v8",
+  store_compact_cov=True,
 ):
   base = training(group=group, buffer_size=buffer_size, replay_ratio=0)
   policy_cfg = base.policy.cfg
@@ -130,7 +135,9 @@ def v8_training(
 
   runner.reset_collection = MethodType(reset, runner)
   runner.step = MethodType(step, runner)
-  result = EITTraining(runner, base.cfg, policy_cfg)
+  result = EITTraining(
+    runner, replace(base.cfg, store_compact_cov=store_compact_cov), policy_cfg
+  )
   return result
 
 

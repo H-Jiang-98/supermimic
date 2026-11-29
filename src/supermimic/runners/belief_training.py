@@ -433,8 +433,8 @@ class BeliefModelTraining:
     # checkpoint layout while retaining the active replay if allocation fails.
     replay = runner.replay_buffer
     if replay.posterior_cache is not None and not replay.insert_count:
-      cache = replay.prepare_posterior_cache(
-        runner.posterior_save_stride, runner.cfg.history_length
+      cache = runner.prepare_posterior_cache(
+        replay, runner.posterior_save_stride, runner.store_compact_cov
       )
     else:
       replay = runner._make_replay_buffer()

@@ -14,7 +14,11 @@ from supermimic.estimator_inputs import (
   v8_actor_features,
   v8_tracking_frame,
 )
-from supermimic.utils.lie_state import LieState, heading_measurement
+from supermimic.utils.lie_state import (
+  LieState,
+  heading_measurement,
+  heading_projection_valid,
+)
 from supermimic.validation.config import scenario_seed
 from supermimic.validation.nominal_runtime import NominalRuntime
 
@@ -59,6 +63,23 @@ class HeadingObservations:
     self.valid = (t * dt * hz + phase).floor() > ((t - 1) * dt * hz + phase).floor()
     self.noise = torch.stack(samples, dim=1).to(device)
     self.gt_noise = torch.stack(perturbations, dim=1).to(device)
+
+  def planar_availability(self, truth, prior, live, frame, noise_ids, heading_std):
+    """Pilot eligibility before scheduling or fusion, for independent packet audits."""
+    xy = truth.position[:, :2] + self.xy_std * self.xy_noise[frame, noise_ids]
+    xy_available = (
+      live
+      & xy.isfinite().all(-1)
+      & prior.position[:, :2].isfinite().all(-1)
+      & prior.rotation.isfinite().all(dim=(-2, -1))
+    )
+    yaw_available = (
+      live
+      & heading_projection_valid(truth.rotation)
+      & heading_projection_valid(prior.rotation)
+      & (heading_std * self.noise[frame, noise_ids]).isfinite()
+    )
+    return torch.stack((xy_available, yaw_available), dim=-1)
 
   def correct(
     self,

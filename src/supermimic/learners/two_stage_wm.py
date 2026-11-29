@@ -17,6 +17,7 @@ from supermimic.replay_buffer import ReplayBuffer
 from supermimic.representations import StateRepresentation
 from supermimic.utils.lie_state import LieState, local_error
 from supermimic.utils.profiling import StreamTimer
+from supermimic.utils.validation import raise_if_invalid
 
 
 @dataclass(frozen=True)
@@ -112,20 +113,25 @@ class TwoStageWorldModelLearner:
       or states.shape[-1] != 71
       or actions.shape[-1] != 29
       or not states.numel()
-      or not torch.isfinite(states).all()
-      or not torch.isfinite(actions).all()
     ):
       raise ValueError(
         "Normalization requires aligned finite training states and actions"
       )
     norm_sq = states[..., 3:7].square().sum(-1)
-    if not (torch.isfinite(norm_sq) & (norm_sq > 0)).all():
-      raise ValueError("Invalid training state quaternion")
-    if staged is None:
-      staged = deepcopy(self.dynamics.normalizers())
+    invalid = {
+      "Normalization requires aligned finite training states and actions": ~(
+        torch.isfinite(states).all() & torch.isfinite(actions).all()
+      ),
+      "Invalid training state quaternion": ~(
+        torch.isfinite(norm_sq) & (norm_sq > 0)
+      ).all(),
+    }
+    staged = deepcopy(self.dynamics.normalizers() if staged is None else staged)
     self.mean.update_normalization(states, actions, normalizers=staged)
-    if not all(torch.isfinite(v).all() for n in staged for v in n.buffers()):
-      raise ValueError("Non-finite model normalization statistics")
+    invalid["Non-finite model normalization statistics"] = ~torch.stack(
+      [v.isfinite().all() for n in staged for v in n.buffers()]
+    ).all()
+    raise_if_invalid(invalid)
     return staged
 
   def _commit_normalization(self, staged) -> None:

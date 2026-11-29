@@ -29,6 +29,7 @@ sampling_mode = "return"
 log_interval = 10
 save_interval = 1000
 posterior_save_stride = 1
+store_compact_cov = true
 
 mean_lr = 2e-4
 mean_updates = 10

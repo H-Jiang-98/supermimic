@@ -69,14 +69,22 @@ def validate_eit_checkpoint_contract(
     if isinstance(settings, dict) and isinstance(noise := settings.get(key), dict):
       GaussianMeasurementConfig(**noise)
   if kind == "policy":
-    from supermimic.posterior_replay import POSTERIOR_REPLAY_VERSION
+    from supermimic.posterior_replay import (
+      COMPACT_POSTERIOR_REPLAY_VERSION,
+      POSTERIOR_REPLAY_VERSION,
+    )
 
     error = "Invalid incremental posterior replay checkpoint contract"
     try:
       stride = saved["loop_config"]["posterior_save_stride"]
+      compact = saved["loop_config"].get("store_compact_cov", False)
       revision = saved["model_revision"]
+      expected_protocol = (
+        COMPACT_POSTERIOR_REPLAY_VERSION if compact else POSTERIOR_REPLAY_VERSION
+      )
       compatible = (
-        saved.get("posterior_replay_protocol") == POSTERIOR_REPLAY_VERSION
+        type(compact) is bool
+        and saved.get("posterior_replay_protocol") == expected_protocol
         and type(stride) is int
         and 1 <= stride <= saved["runner_config"]["buffer_size"]
         and type(revision) is int

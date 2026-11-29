@@ -36,9 +36,23 @@ def verify_pilot(directory, manifest, records, paired_noise):
       expected = np.zeros(n, dtype=bool)
     with np.load(scenario.path(directory / "controls"), allow_pickle=False) as audit:
       if "xy_std" in manifest:
-        for key in ("heading_applied", "xy_applied"):
-          if np.any(audit[key] & ~expected):
-            raise ValueError(f"Unscheduled localization correction in {scenario}")
+        for channel in ("xy", "heading"):
+          applied = audit[f"{channel}_applied"]
+          if applied.shape != (n,) or applied.dtype != np.bool_:
+            raise ValueError(f"Invalid {channel} fusion mask in {scenario}")
+          name = f"{channel}_available"
+          if name not in audit:
+            # Older audits can prove completeness when every scheduled component fused.
+            if not np.array_equal(applied, expected):
+              raise ValueError(f"Missing {name} in {scenario}; rerun the v9 pilot")
+            continue
+          available = audit[name]
+          if available.shape != (n,) or available.dtype != np.bool_:
+            raise ValueError(f"Invalid {channel} availability mask in {scenario}")
+          if not np.array_equal(applied, expected & available):
+            raise ValueError(
+              f"{channel} fusion disagrees with schedule and availability in {scenario}"
+            )
         packet_count += int((audit["heading_applied"] | audit["xy_applied"]).sum())
       else:
         packet_count += int(expected.sum())

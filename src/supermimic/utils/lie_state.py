@@ -75,6 +75,11 @@ def _matrix_from_quat(quaternion: torch.Tensor) -> torch.Tensor:
   )
 
 
+def restore_rotation_precision(rotation: torch.Tensor) -> torch.Tensor:
+  """Recover an orthonormal matrix after widening rounded rotation coordinates."""
+  return _matrix_from_quat(matrix_to_quat(rotation))
+
+
 def _so3_coefficients(theta: torch.Tensor) -> tuple[torch.Tensor, ...]:
   """Rodrigues coefficients with analytic Taylor branches through theta=0.
 
@@ -178,9 +183,7 @@ class LieState:
     if torch.finfo(result.rotation.dtype).eps < torch.finfo(self.rotation.dtype).eps:
       self.validate()
       # Reconstruct SO(3) at the destination precision.
-      result = replace(
-        result, rotation=_matrix_from_quat(matrix_to_quat(result.rotation))
-      )
+      result = replace(result, rotation=restore_rotation_precision(result.rotation))
     return result
 
   def index(self, selection) -> LieState:

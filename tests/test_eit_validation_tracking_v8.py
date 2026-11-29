@@ -1,3 +1,4 @@
+from dataclasses import asdict, replace
 from unittest.mock import patch
 
 import numpy as np
@@ -6,9 +7,14 @@ import torch
 
 from supermimic.scripts.eval_eit_tracking_v8 import FREQUENCIES, frequency_manifest
 from supermimic.validation.config import atomic_json, digest
-from supermimic.validation.nominal import FRAME_COLUMNS, save_episode, scenario_groups
+from supermimic.validation.nominal import (
+  FRAME_COLUMNS,
+  Scenario,
+  save_episode,
+  scenario_groups,
+)
 from supermimic.validation.tracking_v8 import ROUTES, HeadingObservations
-from supermimic.validation.tracking_v8_report import frequency_report
+from supermimic.validation.tracking_v8_report import frequency_report, verify_pilot
 from tests.test_estimator_belief_filter import _fixture
 
 
@@ -50,6 +56,87 @@ def test_packet_correction_updates_only_receiving_live_rows():
   assert applied.tolist() == [True, False, False] and not bad.any()
   torch.testing.assert_close(result.covariance_sqrt[1:], prior.covariance_sqrt[1:])
   assert not torch.equal(result.covariance_sqrt[0], prior.covariance_sqrt[0])
+
+
+def test_planar_pilot_availability_before_fusion_and_with_undefined_yaw():
+  estimator, belief, _, _ = _fixture(batch=4, dtype=torch.float64)
+  packets = HeadingObservations([("clip", 1)], 1, 50, 0.02, "cpu", xy_std=0.05)
+  noise_ids = torch.zeros(4, dtype=torch.long)
+  rotation = belief.mean.rotation.clone()
+  rotation[0] = rotation.new_tensor([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+  mean = replace(belief.mean, rotation=rotation)
+  truth_rotation = belief.mean.rotation.clone()
+  truth_rotation[1] = rotation[0]
+  truth = replace(belief.mean, rotation=truth_rotation)
+  live = torch.tensor([True, True, True, False])
+  available = packets.planar_availability(truth, mean, live, 0, noise_ids, 0.05)
+  assert available.tolist() == [
+    [True, False],
+    [True, False],
+    [True, True],
+    [False, False],
+  ]
+  xy = torch.zeros_like(live)
+  yaw = torch.zeros_like(live)
+  packets.correct(
+    estimator,
+    replace(belief, mean=mean),
+    torch.zeros_like(live),
+    truth,
+    live,
+    0,
+    noise_ids,
+    0.05,
+    yaw,
+    xy,
+  )
+  assert torch.equal(torch.stack((xy, yaw), -1), available)
+
+
+def test_planar_pilot_rejects_dropped_components_and_accepts_legacy_complete_audits(
+  tmp_path,
+):
+  scenario = Scenario("clip", 7, "Belief-in-Loop")
+  count = 8
+  manifest = {
+    "motions": [{"name": "clip", "sha256": "1" * 64}],
+    "heading_hz": 50,
+    "xy_std": 0.05,
+  }
+  atomic_json(tmp_path / "timing.json", {"dt": 0.02})
+  path = scenario.path(tmp_path / "controls")
+  path.parent.mkdir(parents=True)
+  all_frames = np.ones(count, dtype=bool)
+  audit = dict(
+    actions=np.zeros((count, 29)),
+    noise=np.zeros((count, 64)),
+    xy_applied=all_frames.copy(),
+    heading_applied=all_frames.copy(),
+  )
+
+  def verify():
+    np.savez(path, **audit)
+    return verify_pilot(
+      tmp_path, manifest, [dict(asdict(scenario), executed=count)], {}
+    )
+
+  assert verify() == count
+  audit["heading_applied"][0] = False
+  with pytest.raises(ValueError, match="Missing heading_available"):
+    verify()
+  audit.update(
+    heading_available=audit["heading_applied"].copy(), xy_available=all_frames
+  )
+  assert verify() == count
+  for name in ("xy_applied", "heading_applied"):
+    original = audit[name]
+    audit[name] = np.zeros(count, dtype=bool)
+    with pytest.raises(ValueError, match="fusion disagrees"):
+      verify()
+    audit[name] = original
+  manifest["heading_hz"] = 0
+  with pytest.raises(ValueError, match="fusion disagrees"):
+    verify()
 
 
 @pytest.mark.parametrize("rates", [FREQUENCIES, (7.5,), (0,), (1.25, 4.5)])

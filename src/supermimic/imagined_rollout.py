@@ -108,6 +108,13 @@ def prepare_rollout(
       or not torch.isfinite(gt_noise).all()
     ):
       raise ValueError("Invalid rollout GT noise")
+  return prepare_validated_rollout(env, batch, belief, horizon, gt_noise)
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
+def prepare_validated_rollout(env, batch, belief, horizon, gt_noise=None):
+  """Build the references and initial state for a slice of validated rollout inputs."""
   aux, rep = env._unpack_initial_states(batch)
   times = batch["motion_time"]
   ends = env.motion.motion_ends

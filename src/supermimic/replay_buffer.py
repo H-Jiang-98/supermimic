@@ -11,7 +11,7 @@ from supermimic.posterior_replay import (
   unpack_belief,
 )
 from supermimic.utils.lie_state import LieState
-from supermimic.utils.validation import rotation_valid
+from supermimic.utils.validation import raise_if_invalid, rotation_valid
 
 MODEL_REPLAY_FIELDS = frozenset(
   ("state", "action", "sim_ctx", "episode_id", "time_index", "terminated", "truncated")
@@ -136,23 +136,67 @@ class ReplayBuffer:
       batch_size=[num_envs, buffer_size],
     )
 
-  def enable_posterior_cache(self, stride: int, history_length: int) -> None:
-    self.posterior_cache = self.prepare_posterior_cache(stride, history_length)
+  def enable_posterior_cache(
+    self,
+    stride: int,
+    history_length: int,
+    *,
+    store_compact_cov=True,
+    default_joint_pos=None,
+    measurement_config=None,
+  ) -> None:
+    self.posterior_cache = self.prepare_posterior_cache(
+      stride,
+      history_length,
+      store_compact_cov=store_compact_cov,
+      default_joint_pos=default_joint_pos,
+      measurement_config=measurement_config,
+    )
 
   def prepare_posterior_cache(
-    self, stride: int, history_length: int
+    self,
+    stride: int,
+    history_length: int,
+    *,
+    store_compact_cov=True,
+    default_joint_pos=None,
+    measurement_config=None,
   ) -> PosteriorReplay:
     """Prepare an empty ring layout without mutating replay during preflight."""
     if self.replay_mode != "full" or self.insert_count:
       raise ValueError("Enable posterior replay before collecting full replay")
     PosteriorReplay.validate_config(self.buffer_size, stride, history_length)
-    if self.posterior_cache is not None:
-      if (self.posterior_cache.stride, self.posterior_cache.history_length) == (
-        stride,
-        history_length,
-      ):
-        return self.posterior_cache
-    return PosteriorReplay(self, stride, history_length)
+    if type(store_compact_cov) is not bool:
+      raise ValueError("store_compact_cov must be boolean")
+    cache = self.posterior_cache
+    if store_compact_cov and cache is not None and cache.store_compact_cov:
+      if default_joint_pos is None and measurement_config is None:
+        default_joint_pos, measurement_config = (
+          cache.default_joint_pos,
+          cache.measurement_config,
+        )
+    if (
+      cache is not None
+      and (
+        cache.stride,
+        cache.history_length,
+        cache.store_compact_cov,
+      )
+      == (stride, history_length, store_compact_cov)
+      and (
+        not store_compact_cov
+        or cache.matches_calibration(default_joint_pos, measurement_config)
+      )
+    ):
+      return cache
+    return PosteriorReplay(
+      self,
+      stride,
+      history_length,
+      store_compact_cov=store_compact_cov,
+      default_joint_pos=default_joint_pos,
+      measurement_config=measurement_config,
+    )
 
   def posterior_frames(self, *args, **kwargs):
     if self.posterior_cache is None:
@@ -232,6 +276,10 @@ class ReplayBuffer:
     for field in ("state", "action", "sim_ctx", "tracking_error", "heading", "xy"):
       if field in frame.keys():
         invalid[f"Non-finite replay {field}"] = ~torch.isfinite(frame[field]).all()
+    if self.posterior_cache is not None and self.posterior_cache.store_compact_cov:
+      invalid["Non-finite replay actor_obs measurement"] = (
+        ~frame["actor_obs"][..., 3:64].isfinite().all()
+      )
     if "episode_id" in frame.keys():
       invalid["Invalid replay state rotation"] = ~rotation_valid(
         LieState.from_full(frame["state"]).rotation
@@ -253,11 +301,7 @@ class ReplayBuffer:
         invalid["Inconsistent simulation context across a replay transition"] = (
           consecutive & (previous["sim_ctx"] != frame["sim_ctx"]).any(dim=-1)
         ).any()
-    if invalid:
-      flags = torch.stack(tuple(invalid.values()))
-      # One host decision on the success path, irrespective of replay length.
-      if flags.any():
-        raise ValueError(tuple(invalid)[flags.tolist().index(True)])
+    raise_if_invalid(invalid)
 
   @torch.no_grad()
   def validate_contents(self) -> None:
@@ -573,10 +617,10 @@ class ReplayBuffer:
       (slots[:, None] + torch.arange(horizon + 1, device=slots.device))
       % self.buffer_size,
     ]
-    belief = unpack_belief(
-      cache.storage["posterior_mean"][rows, pslots],
-      cache.storage["posterior_sqrt_tril"][rows, pslots],
-      dtype=frames["state"].dtype,
+    belief = cache.read_belief(
+      rows,
+      pslots,
+      frames["actor_obs"][:, 0],
     )
     return frames, belief.detach()
 

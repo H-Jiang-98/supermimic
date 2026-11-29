@@ -53,7 +53,12 @@ def setup_env(group="belief"):
   env.replay_buffer = ReplayBuffer(schema, 4, BATCH)
   posterior = None
   if group == "gt":
-    env.replay_buffer.enable_posterior_cache(1, HISTORY)
+    env.replay_buffer.enable_posterior_cache(
+      1,
+      HISTORY,
+      default_joint_pos=estimator.default_joint_pos,
+      measurement_config=estimator.measurement_config,
+    )
     posterior = env.replay_buffer.posterior_cache.capture(
       env.replay_buffer, belief, env.dynamics.model_revision
     )
@@ -408,6 +413,52 @@ def test_real_runner_failure_before_action_retries_and_keeps_model_snapshot(
   assert not runner.world_model_learner.update_normalization.called
   assert runner._dynamics.model_version == version
   assert runner.replay_buffer.num_transitions == 2  # One batched record per step.
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_physical_joint_calibration_checked_on_binding_only(monkeypatch, inference):
+  runner = _runner()
+  env, _, prior = setup_env()
+  runner.cfg.process_noise = env.dynamics.process_noise_config
+  runner._dynamics = env.dynamics
+  real, _ = runner.configure_belief_filter(FixedBeliefPrior(prior))
+  runner._episode_id = torch.arange(BATCH)
+  runner._time_index = torch.zeros_like(runner._episode_id)
+  with torch.inference_mode(inference):
+    original = runner._representation._default_joint_pos.clone()
+    runner._representation._default_joint_pos = original
+    real.estimator.default_joint_pos = original.clone()
+  equal = torch.equal
+  comparisons = []
+
+  def track(left, right):
+    if left.shape == right.shape == (29,):
+      comparisons.append(left)
+    return equal(left, right)
+
+  monkeypatch.setattr(torch, "equal", track)
+  with torch.inference_mode(inference):
+    runner.posterior_provider = real
+  assert not runner._representation._default_joint_pos.is_inference()
+  assert not real.estimator.default_joint_pos.is_inference()
+  if inference:
+    with torch.inference_mode():
+      original.add_(1)
+  assert len(comparisons) == 1
+  _build_current(runner)
+  _build_current(runner)
+  assert len(comparisons) == 1
+  mismatch = BeliefProvider(
+    LieBeliefFilter(
+      runner._dynamics,
+      real.estimator.measurement_config,
+      real.estimator.default_joint_pos + 1,
+    ),
+    differentiable=False,
+  )
+  with pytest.raises(ValueError, match="joint calibration"):
+    runner.posterior_provider = mismatch
+  assert runner.posterior_provider is real
 
 
 @pytest.mark.parametrize(

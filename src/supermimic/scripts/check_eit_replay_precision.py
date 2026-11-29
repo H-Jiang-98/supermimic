@@ -265,9 +265,11 @@ def main():
   motion = cast(MotionCommandCfg, env_cfg.commands["motion"])
   motion.motion_file = str(args.motion_file.resolve())
   motion.sampling_mode = "uniform"
-  # Retain every posterior for the audit; collect with the checkpoint's episode limit.
+  # Audit codecs against the full physical posterior at every step.
   loop_cfg = replace(
-    EITTrainingCfg(**saved_loop_config(saved)), posterior_save_stride=1
+    EITTrainingCfg(**saved_loop_config(saved)),
+    posterior_save_stride=1,
+    store_compact_cov=False,
   )
   configure_estimator_env_cfg(env_cfg, max_episode_steps=loop_cfg.max_episode_steps)
   env = create_env(env_cfg, args.num_envs, "cpu")

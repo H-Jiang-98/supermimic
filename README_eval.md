@@ -31,6 +31,8 @@ v9 使用 `eval_eit_tracking_v9.toml` 评估 x/y/yaw 外源观测。v8 使用 `e
 
 `--pilot` 在独立目录测试 walk 与 fall/get-up 各最多 32 步，报告会核对实际融合掩码及配对噪声；短程完成率只反映该前缀。可用 `run --heading-hz 2` 单独运行一档，所选档位完成后运行 `report` 汇总。默认每批最多 2,560 个环境，使用 `--num-envs` 调整。续跑请沿用同一容量。
 
+v9 pilot 在融合前分别记录 XY 与航向是否可用。报告逐帧对照调度和这两项记录，能区分航向投影退化与应融合的观测被跳过。重新运行 `run --pilot` 会补跑缺少这些记录的旧 v9 轨迹。
+
 噪声扫描需要显式指定 `--condition prior-2|prior-4|sensor-2|sensor-4`。每个条件单独跑四档，使用独立结果目录。prior 倍率作用于先验均值扰动和协方差平方根，sensor 倍率仅作用于本体噪声和滤波器本体测量标准差。各条件使用 checkpoint 的航向标准差及 GT 状态扰动。
 
 ## 旧 checkpoint 启动播放

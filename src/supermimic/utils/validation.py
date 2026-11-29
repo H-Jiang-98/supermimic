@@ -3,6 +3,14 @@
 import torch
 
 
+def raise_if_invalid(invalid: dict[str, torch.Tensor]) -> None:
+  """Report the first failed device predicate with one host decision on success."""
+  if invalid:
+    flags = torch.stack(tuple(invalid.values()))
+    if flags.any():
+      raise ValueError(tuple(invalid)[flags.tolist().index(True)])
+
+
 @torch.no_grad()
 def validate_state_dict(module: torch.nn.Module, supplied: dict, name: str) -> None:
   """Check every tensor before load_state_dict can copy a partial checkpoint."""

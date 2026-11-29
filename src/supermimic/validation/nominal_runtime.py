@@ -270,7 +270,7 @@ class NominalRuntime(ABC):
       self.measurement,
       self.device,
     )
-    heading = applied_heading = applied_xy = None
+    applied_heading = applied_xy = planar_available = None
     from supermimic.validation.tracking_v8 import HeadingObservations
 
     heading = HeadingObservations(
@@ -286,6 +286,7 @@ class NominalRuntime(ABC):
       applied_heading = torch.zeros(max(plans), n, dtype=torch.bool, device=self.device)
       if "xy_std" in self.manifest:
         applied_xy = torch.zeros_like(applied_heading)
+        planar_available = applied_heading.new_zeros((max(plans), n, 2))
     std = self.measurement.standard_deviations(
       29, device=self.device, dtype=truth.position.dtype
     )
@@ -343,7 +344,16 @@ class NominalRuntime(ABC):
         xy_flags = None if applied_xy is None else applied_xy[frame, sl]
         if xy_flags is None and applied is not None and "xy_std" in self.manifest:
           xy_flags = torch.zeros_like(applied)
-        if heading is not None and self.manifest["heading_hz"] > 0:
+        if planar_available is not None:
+          planar_available[frame, sl] = heading.planar_availability(
+            current.index(sl),
+            pre_heading.mean,
+            active[sl] & ~bad[sl] & ~filter_bad,
+            frame,
+            noise_ids[sl],
+            self.manifest["heading_std"],
+          )
+        if self.manifest["heading_hz"] > 0:
           result, filter_bad = heading.correct(
             self.filters[key],
             result,
@@ -357,7 +367,6 @@ class NominalRuntime(ABC):
             xy_flags,
           )
         if applied is not None:
-          assert heading is not None
           if audit_flags is not None:
             audit_flags.copy_(applied)
           root_history[key].append(
@@ -519,6 +528,9 @@ class NominalRuntime(ABC):
         extras = {}
         if applied_heading is not None:
           extras["heading_applied"] = applied_heading[:count, i].cpu().numpy()
+        if planar_available is not None:
+          masks = planar_available[:count, i].cpu().numpy()
+          extras.update(xy_available=masks[:, 0], heading_available=masks[:, 1])
         if applied_xy is not None:
           extras["xy_applied"] = applied_xy[:count, i].cpu().numpy()
         audit(

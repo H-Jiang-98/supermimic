@@ -76,8 +76,8 @@ def test_invalid_components_and_missing_rows():
   assert torch.equal(result.covariance_sqrt[2], prior.covariance_sqrt[2])
 
 
-def test_replayed_successor_matches_online_posterior():
-  loop = v8_training(buffer_size=8, version="v9")
+def test_full_replay_successor_matches_online_posterior():
+  loop = v8_training(buffer_size=8, version="v9", store_compact_cov=False)
   runner = loop.runner
   runner.cfg.heading_rate_hz = (50.0, 50.0)
   # Keep model normalization fixed throughout this online/replay parity check.
@@ -107,3 +107,20 @@ def test_replayed_successor_matches_online_posterior():
   )
   assert skipped == 0
   torch.testing.assert_close(score, expected, atol=2e-5, rtol=2e-5)
+
+
+def test_compact_replay_rejects_matching_collector_offsets_changed_after_collection():
+  loop = v8_training(version="v9")
+  loop.refresh_collection()
+  runner = loop.runner
+  runner.step()
+  cache = runner.replay_buffer.posterior_cache
+  saved_offsets = cache.default_joint_pos.clone()
+  runner.posterior_provider.estimator.default_joint_pos.add_(1)
+  runner._representation._default_joint_pos.add_(1)
+  with pytest.raises(ValueError, match="differs from compact replay"):
+    runner.step()
+  assert runner.replay_buffer.insert_count == 1
+  torch.testing.assert_close(cache.default_joint_pos, saved_offsets)
+  with pytest.raises(ValueError, match="Cannot change compact replay calibration"):
+    runner.configure_belief_filter()

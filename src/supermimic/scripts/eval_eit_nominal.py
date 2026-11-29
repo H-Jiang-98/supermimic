@@ -34,16 +34,14 @@ def episode_ready(output, manifest, scenario, planned, record, audit):
         import numpy as np
 
         with np.load(path, allow_pickle=False) as data:
-          if (
-            "heading_applied" not in data
-            or data["heading_applied"].dtype != np.bool_
-            or data["heading_applied"].shape != (len(track[1]),)
-          ):
-            return False
-          if "xy_std" in manifest and (
-            "xy_applied" not in data
-            or data["xy_applied"].dtype != np.bool_
-            or data["xy_applied"].shape != (len(track[1]),)
+          masks = ("heading_applied",)
+          if "xy_std" in manifest:
+            masks += ("xy_applied", "xy_available", "heading_available")
+          if any(
+            key not in data
+            or data[key].dtype != np.bool_
+            or data[key].shape != (len(track[1]),)
+            for key in masks
           ):
             return False
     except ValueError:

@@ -71,7 +71,7 @@ def _training_args(settings: dict) -> list[str]:
       args.extend([f"--heading-min-hz={lo}", f"--heading-max-hz={hi}"])
       continue
     flag = "--" + name.replace("_", "-")
-    if name in JACOBIAN_GRAD_OPTIONS:
+    if name == "store_compact_cov" or name in JACOBIAN_GRAD_OPTIONS:
       if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
       args.append(flag if value else "--no-" + name.replace("_", "-"))
