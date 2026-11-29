@@ -113,9 +113,12 @@ class EITTrainingCfg:
   cov_microbatch_size: int = 1
   cov_validation_windows: int = 8
   cov_validation_horizon: int = 16
+  cov_fit_transition_jacobian_grad: bool = True
   max_episode_steps: int = 500
 
   def __post_init__(self):
+    if type(self.cov_fit_transition_jacobian_grad) is not bool:
+      raise ValueError("cov_fit_transition_jacobian_grad must be boolean")
     if self.lambda_nll is not None and (
       type(self.lambda_nll) not in (float, int)
       or not math.isfinite(self.lambda_nll)
@@ -149,6 +152,7 @@ def saved_loop_config(checkpoint: dict) -> dict:
     config.update(
       {k: v for k, v in defaults.items() if k.startswith("cov_") or k == "lambda_nll"}
     )
+  config.setdefault("cov_fit_transition_jacobian_grad", True)
   # Historical training timeout was ten seconds at 50 Hz.
   config.setdefault("max_episode_steps", 500)
   return config
@@ -547,7 +551,7 @@ class EITTraining(BeliefModelTraining):
       raise ValueError("Checkpoint ReturnSampler configuration mismatch")
     if sampler is not None:
       deepcopy(sampler).load_state_dict(state["return_sampler"])
-    if state.get("policy_config") != asdict(self.policy.cfg):
+    if not self.policy.cfg.matches_checkpoint(state.get("policy_config")):
       raise ValueError("EIT policy configuration mismatch")
     candidate_critic = deepcopy(self.policy.critic)
     candidate_critic.load_checkpoint(state["critic"])

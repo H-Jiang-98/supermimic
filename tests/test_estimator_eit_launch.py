@@ -75,6 +75,16 @@ def test_env_setup_can_replace_positional_arguments(tmp_path):
   ]
 
 
+def test_duplicate_implicit_and_explicit_jacobian_defaults(config, tmp_path):
+  config["training"]["policy_version"] = "v8"
+  base = dict(config["methods"]["belief"], lambda_NLL=1)
+  config["methods"] = {
+    "belief": [base, dict(base, policy_transition_jacobian_grad=True)]
+  }
+  with pytest.raises(ValueError, match="Duplicate EIT run"):
+    plan(config, tmp_path)
+
+
 @pytest.mark.parametrize(
   "allocator_env,from_setup",
   [

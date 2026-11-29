@@ -51,6 +51,7 @@ class BeliefPolicyLearnerCfg:
   max_grad_norm: float = 1.0
   value_clipping: bool = True
   batch_motion_encoder: bool = True
+  policy_transition_jacobian_grad: bool = True
 
   def __post_init__(self):
     for key in (
@@ -79,6 +80,19 @@ class BeliefPolicyLearnerCfg:
       raise ValueError("Policy requires 0 <= gamma < 1 and 0 <= lambda <= 1")
     if type(self.value_clipping) is not bool:
       raise ValueError("value_clipping must be boolean")
+    if type(self.policy_transition_jacobian_grad) is not bool:
+      raise ValueError("policy_transition_jacobian_grad must be boolean")
+
+  def matches_checkpoint(self, saved) -> bool:
+    return isinstance(saved, dict) and asdict(self) == saved_policy_config(saved)
+
+
+def saved_policy_config(config: dict) -> dict:
+  """Older checkpoints and live references always differentiated the transition Jacobian."""
+  grad = config.get("policy_transition_jacobian_grad", True)
+  if type(grad) is not bool:
+    raise ValueError("policy_transition_jacobian_grad must be boolean")
+  return dict(config, policy_transition_jacobian_grad=grad)
 
 
 def policy_metrics_for_json(metrics):
@@ -531,6 +545,7 @@ class BeliefActorCriticPolicyLearner:
             None if cfg.num_samples == 1 else process_noise[t],
             measurement_noise[t],
             t,
+            transition_jacobian_grad=cfg.policy_transition_jacobian_grad,
           )
           obs, bad_features = observe(env, prepared, state, t + 1)
           invalid = invalid | failed | bad_features
@@ -937,7 +952,7 @@ class BeliefActorCriticPolicyLearner:
     if (
       not isinstance(state, dict)
       or state.get("version") != "belief_policy_learner_v2"
-      or state.get("config") != asdict(self.cfg)
+      or not self.cfg.matches_checkpoint(state.get("config"))
       or state.get("contract") != self._contract()
       or state.get("model_version") != self.wm_env.dynamics.model_version
     ):

@@ -565,20 +565,24 @@ def test_compiled_baseline_graph_matches_eager(graph_policy, group, residual, sa
 
 
 @pytest.mark.parametrize(
-  "group,compiled,film_hidden_dims",
+  "group,compiled,film_hidden_dims,jacobian_grad",
   [
-    (group, compiled, (128, 64))
+    (group, compiled, (128, 64), True)
     for compiled in (False, True)
     for group in ("gt", "mean", "belief")
   ]
-  + [pytest.param("belief", True, (24, 12, 8), id="custom-film")],
+  + [
+    pytest.param("belief", True, (24, 12, 8), True, id="custom-film"),
+    pytest.param("belief", True, (128, 64), False, id="frozen-transition-jacobian"),
+  ],
 )
 def test_v8_complete_graph_update_matches_uncaptured(
-  graph_policy, group, compiled, film_hidden_dims
+  graph_policy, group, compiled, film_hidden_dims, jacobian_grad
 ):
   policy, starts = graph_policy(
     group, compiled=compiled, policy_version="v8", film_hidden_dims=film_hidden_dims
   )
+  policy.cfg = replace(policy.cfg, policy_transition_jacobian_grad=jacobian_grad)
   if group == "belief":
     # Exercise a live covariance-to-action path. At zero FiLM initialization,
     # tiny first hidden-layer gradients make Muon's normalization amplify FP32

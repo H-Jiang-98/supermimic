@@ -496,16 +496,26 @@ class LieBeliefFilter:
       raise ValueError("Action and context must be finite")
     return self._prediction_kernel(belief.mean, belief.covariance_sqrt, action, context)
 
-  def _prediction_kernel(self, mean, covariance_sqrt, action, context):
+  def _prediction_kernel(
+    self, mean, covariance_sqrt, action, context, *, transition_jacobian_grad=True
+  ):
     nominal, factor = self.dynamics.distribution_lie(mean, action, context)
-    jacobian = self.transition_jacobian(mean, action, context, nominal)
+    # Keep the local derivative in epsilon even when F is constant in the outer loss.
+    with torch.set_grad_enabled(transition_jacobian_grad and torch.is_grad_enabled()):
+      jacobian = self.transition_jacobian(mean, action, context, nominal)
     lower = self._propagate(jacobian, covariance_sqrt, factor)
     return BeliefState(nominal, covariance_sqrt=lower), jacobian, factor
 
-  def replay_step_kernel(self, belief, action, context, measurement, std):
+  def replay_step_kernel(
+    self, belief, action, context, measurement, std, *, transition_jacobian_grad=True
+  ):
     """One differentiable replay step on sealed inputs, without per-frame diagnostics."""
     predicted = self._prediction_kernel(
-      belief.mean, belief.covariance_sqrt, action, context
+      belief.mean,
+      belief.covariance_sqrt,
+      action,
+      context,
+      transition_jacobian_grad=transition_jacobian_grad,
     )[0]
     return self._correction_kernel(predicted, measurement, std)[0]
 
@@ -518,17 +528,22 @@ class LieBeliefFilter:
     measurement: torch.Tensor,
     *,
     measurement_std: torch.Tensor,
+    transition_jacobian_grad: bool = True,
   ) -> tuple[LieState, torch.Tensor, torch.Tensor]:
     """Unchecked tensor transition with explicit noise constants.
 
     The caller validates initial tensors and pins model/configuration for the
-    rollout. No provider state, host numerical decisions, cache initialization,
-    or detach of differentiable outputs occurs here. ``invalid`` is a boolean
+    rollout. The caller selects the outer gradient through F. No provider state,
+    host numerical decisions or cache initialization occur here. ``invalid`` is a boolean
     tensor with the belief's leading batch shape. The factor is (...,70,70),
     action (...,29), measurement (...,64), and measurement_std (64,).
     """
     predicted, jacobian, factor = self._prediction_kernel(
-      mean, covariance_sqrt, action, context
+      mean,
+      covariance_sqrt,
+      action,
+      context,
+      transition_jacobian_grad=transition_jacobian_grad,
     )
     result, *_ = self._correction_kernel(predicted, measurement, measurement_std)
     with torch.no_grad():

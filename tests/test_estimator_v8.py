@@ -413,19 +413,38 @@ def test_v8_filter_and_film_gradients_and_actor_permissions():
   prepared = prepare_rollout(policy.wm_env, starts, policy.cfg.horizon, *noises)
   lower = prepared.state.belief.covariance_sqrt.requires_grad_()
   position = prepared.state.belief.mean.position.requires_grad_()
-  result = policy._rollout_kernel(prepared, *noises, policy.cfg.horizon)
-  gradients = torch.autograd.grad(
-    result.returns.sum(),
-    (lower, position, policy.actor.film[-1].weight),
-    retain_graph=True,
-  )
-  assert all(torch.isfinite(g).all() and g.abs().sum() > 0 for g in gradients)
-  # Verify that the future covariance itself retains the action->filter path.
-  covariance_grad = torch.autograd.grad(
-    result.final_state.belief.covariance_sqrt.square().sum(),
-    policy.actor.decoder[-1].weight,
-  )[0]
-  assert torch.isfinite(covariance_grad).all() and covariance_grad.abs().sum() > 0
+  values, covariance_gradients = [], []
+  for enabled in (True, False):
+    policy.cfg = replace(policy.cfg, policy_transition_jacobian_grad=enabled)
+    estimator = prepared.estimator
+    with patch.object(estimator, "_propagate", wraps=estimator._propagate) as propagate:
+      result = policy._rollout_kernel(prepared, *noises, policy.cfg.horizon)
+    assert len(propagate.call_args_list) == policy.cfg.horizon
+    assert all(
+      call.args[0].requires_grad == enabled for call in propagate.call_args_list
+    )
+    belief = result.final_state.belief
+    values.append(
+      (
+        result.returns.detach(),
+        belief.mean.to_full().detach(),
+        belief.covariance_sqrt.detach(),
+      )
+    )
+    gradients = torch.autograd.grad(
+      result.returns.sum(),
+      (lower, position, policy.actor.film[-1].weight),
+      retain_graph=True,
+    )
+    assert all(torch.isfinite(g).all() and g.abs().sum() > 0 for g in gradients)
+    # The future covariance retains action gradients even with frozen F.
+    covariance_grad = torch.autograd.grad(
+      belief.covariance_sqrt.square().sum(), policy.actor.decoder[-1].weight
+    )[0]
+    assert torch.isfinite(covariance_grad).all() and covariance_grad.abs().sum() > 0
+    covariance_gradients.append(covariance_grad)
+  torch.testing.assert_close(*values)
+  assert not torch.equal(*covariance_gradients)
   for group in ("gt", "mean"):
     baseline = v8_training(group).actor
     latent = torch.randn(2, baseline.latent_dim, dtype=torch.float64)

@@ -24,6 +24,7 @@ from supermimic.belief import BeliefState
 from supermimic.belief_provider import BeliefProvider
 from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator import LieBeliefFilter
+from supermimic.learners.belief_policy_learner import saved_policy_config
 from supermimic.learners.covariance_windows import score_covariance_batch
 from supermimic.motion_loader import motion_content_digest
 from supermimic.runners.eit_resume_contract import REFERENCE_VERSION
@@ -498,8 +499,11 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
     logs = training.policy.update_from(
       starts, *(noise.to(device) for noise in inputs["noises"])
     )
+    expected = reference["expected_policy"]
+    expected_learner = expected["policy"]
+    expected_config = saved_policy_config(expected_learner["config"])
     equal_tree(
-      reference["expected_policy"],
+      dict(expected, policy=dict(expected_learner, config=expected_config)),
       {
         "logs": logs,
         "actor": training.actor.state_dict(),

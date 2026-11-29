@@ -1,0 +1,102 @@
+# EIT v8 Jacobian 梯度对照。首组关闭两处梯度，后两组各开启一处。
+[paths]
+environment_root = "/mnt/cpfs/zbl-cpfs-new/USERS/leojiang/supermimic_ws"
+dataset_root = "/mnt/cpfs/zbl-cpfs-new/dataset/leojiang/supermimic_ws"
+motion_file = "motions/*.npz"
+checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
+# 留空时按原流程准备初始化。可填绝对路径或相对 checkpoint_root 的路径，多 seed 用 {seed}。
+# 例如 "eit_v8_Lafan_h32_2048envs_belief_NLLsweep_stride1_30k/init/seed{seed}.pt"
+initialization_file = "eit_v8_Lafan_h32_2048envs_3method_stride1_50k/init/eit_v8_Lafan_h32_2048envs_belief_NLLtest3_stride1/seed2027.pt"
+experiment = "eit_v8_test_Jacobian"
+
+[training]
+policy_version = "v8"
+gt_rotation_std = 0.03
+gt_position_std = 0.03
+gt_velocity_std = 0.20
+heading_dropout_probability = 0.25
+heading_min_hz = 0.5
+heading_max_hz = 5.0
+heading_std = 0.05
+jacobian_backend = "increment"
+eager = false
+policy_cuda_graphs = true
+num_envs = 2048
+max_episode_steps = 500 # 每个环境单个 episode 的控制步上限，控制频率为 50 Hz。
+max_iterations = 30_000
+buffer_size = 1000
+replay_ratio = 16
+sampling_mode = "return"
+log_interval = 10
+save_interval = 1000
+posterior_save_stride = 1
+
+mean_lr = 2e-4
+mean_updates = 10
+mean_batch_size = 2048
+mean_window_frames = 8
+cov_lr = 2e-4
+cov_num_windows = 1024
+cov_horizon = 16
+cov_microbatch_size = 1024
+cov_batch_size = 8192
+
+policy_lr = 2e-4
+critic_lr = 2e-4
+policy_updates = 1
+policy_batch_size = 2048
+policy_microbatch_size = 1024
+policy_horizon = 32
+samples = 1
+critic_epochs = 5
+critic_minibatches = 4
+exploration = 0.0
+mean_hidden_dims = [1024,1024,1024]
+cov_hidden_dims = [256, 128]
+actor_hidden_dims = [2048, 1024, 512, 256]
+film_hidden_dims = [256, 128]
+critic_hidden_dims = [256, 128]
+jacobian_batch_chunk_size = 1024
+
+["wm validation"]
+validation_stride = 10
+validation_batch_size = 128
+cov_validation_windows = 128
+cov_validation_horizon = 16
+cov_validation_pairs = 2048
+
+[env.sim.mujoco]
+iterations = 20
+ls_iterations = 50
+
+[initial_belief]
+attitude = 0.03
+position = 0.03
+body_linear_velocity = 0.20
+angular_velocity = 0.12
+joint_position = 0.006
+joint_velocity = 0.30
+
+[[methods.belief]]
+gpus = [1]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 1
+cov_fit_transition_jacobian_grad = false
+policy_transition_jacobian_grad = false
+
+[[methods.belief]]
+gpus = [2]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 1
+cov_fit_transition_jacobian_grad = false
+policy_transition_jacobian_grad = true
+
+[[methods.belief]]
+gpus = [3]
+seeds = [2027]
+residual_actor = true
+lambda_NLL = 1
+cov_fit_transition_jacobian_grad = true
+policy_transition_jacobian_grad = false

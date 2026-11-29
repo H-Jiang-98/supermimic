@@ -150,6 +150,15 @@ episode 开头不足五帧时，重复完整首帧。例如 `t=0` 的历史为 `
 
 `cov_microbatch_size` 控制同时反传的完整窗口数。默认 N=32、H=16、microbatch=1。在线验证通过 `["wm validation"]` 的 `cov_validation_windows` 和 `cov_validation_horizon` 单独设置预算，沿用对应 λ 组的采样规则。`Model/` 与 `ModelValidation/` 分别记录训练和验证指标。策略更新固定 world model 参数，保留动作经过动力学、滤波均值、平方根 covariance 和 FiLM 的梯度。
 
+在 `[training]` 或单个方法表设置以下两个布尔值。方法表可覆盖公共设置。两项均默认为 `true`，恢复训练使用 checkpoint 中的值，旧 checkpoint 按 `true` 恢复。
+
+- `cov_fit_transition_jacobian_grad` 控制 λ > 0 的 posterior NLL 是否对状态转移 Jacobian F 反传。λ = 0 时继续拟合单步过程 NLL。
+- `policy_transition_jacobian_grad` 控制 mean/belief 的想象 rollout 是否对 F 反传，独立于 λ。GT 的想象 rollout 直接推进动力学。
+
+设为 `false` 时，滤波预测仍按每步的状态与动作计算 F，再把 F 作为常量传播平方根协方差。均值、过程噪声因子、校正和前一帧协方差仍可传递梯度。CLI 可分别使用 `--no-cov-fit-transition-jacobian-grad` 和 `--no-policy-transition-jacobian-grad`。
+
+从工作树根目录运行 `.venv/bin/python -m supermimic.scripts.launch_eit --config train_test_Jacobian.toml` 即可执行三组 Jacobian 梯度对照。首组将两处 F 都视为常量，第二组仅在 policy rollout 中对 F 反传，第三组仅在 covariance fit 中对 F 反传。三组共享 seed 2027 的初始化，均使用 belief、残差动作和 λ = 1。输出目录的 `covjac-on/off` 和 `policyjac-on/off` 标明各组开关。在线训练更新后轨迹可以分化，逐项核对前向值时应固定模型权重、replay 起点和噪声。[实验配置](../train_test_Jacobian.toml)
+
 采样器按不同帧长各枚举一次起点，同时划分训练和验证 episode。每批先抽取全部索引，随后按 microbatch 读取帧并展开起点的平方根因子，所有分块按实际样本数加权。训练数据就绪即可更新模型和策略。某个验证项缺少合法样本时，其可用数和抽样数记为 0，本次日志省略该项损失。正 λ 的两项 covariance NLL 共用同一批验证窗口。
 
 生成航向包时检查真实姿态和观测，融合前再检查当前估计姿态。各路径共用水平投影长度平方阈值 `1.1920929e-7`。投影低于或等于阈值、旋转或观测非有限时，跳过该行本帧的航向校正，本体校正和窗口内的 9 维 NLL 继续计算。日志 `Collection/heading_packets_skipped` 和 `Collection/heading_corrections_skipped` 分别统计记录区间内因观测生成和在线融合而跳过的次数。正 λ 的 `Model/heading_corrections_skipped` 和 `ModelValidation/heading_corrections_skipped` 统计对应批次回放中跳过的已有航向包。

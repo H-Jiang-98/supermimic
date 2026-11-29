@@ -204,8 +204,18 @@ def observe(env, prepared, state, step):
   return obs, invalid
 
 
-def imagine_step(env, prepared, state, actions, process_noise, measurement_noise, step):
-  """Advance one fixed rollout frame, retaining every pathwise derivative."""
+def imagine_step(
+  env,
+  prepared,
+  state,
+  actions,
+  process_noise,
+  measurement_noise,
+  step,
+  *,
+  transition_jacobian_grad=True,
+):
+  """Advance one rollout frame using the chosen outer gradient through F."""
   executed = env.limit_actions(actions)
   aux, rep, joints, done, reward = env._wm_step_kernel(
     state.rep,
@@ -238,6 +248,7 @@ def imagine_step(env, prepared, state, actions, process_noise, measurement_noise
       prepared.context,
       sensor[..., :64],
       measurement_std=prepared.measurement_std,
+      transition_jacobian_grad=transition_jacobian_grad,
     )
     belief = BeliefState(mean, covariance_sqrt=lower)
     invalid = invalid | filter_invalid

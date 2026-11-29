@@ -263,6 +263,18 @@ def main():
   )
   parser.add_argument("--jacobian-batch-chunk-size", type=int)
   parser.add_argument("--jacobian-chunk-size", type=int)
+  parser.add_argument(
+    "--cov-fit-transition-jacobian-grad",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Differentiate F during positive-lambda covariance window fitting",
+  )
+  parser.add_argument(
+    "--policy-transition-jacobian-grad",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Differentiate F during filtered imagined policy rollouts",
+  )
   parser.add_argument("--wandb-project", help="Common runner W&B project")
   parser.add_argument("--lambda-nll", type=float, default=None)
   parser.add_argument("--cov-num-windows", type=int, default=32)
@@ -377,6 +389,7 @@ def main():
       validation_batch_size=args.validation_batch_size,
       posterior_save_stride=args.posterior_save_stride,
       lambda_nll=args.lambda_nll,
+      cov_fit_transition_jacobian_grad=args.cov_fit_transition_jacobian_grad,
       cov_num_windows=args.cov_num_windows,
       cov_horizon=args.cov_horizon,
       cov_microbatch_size=args.cov_microbatch_size,
@@ -389,6 +402,7 @@ def main():
       microbatch_size=args.policy_microbatch_size,
       horizon=args.policy_horizon,
       batch_motion_encoder=not args.stepwise_motion_encoder,
+      policy_transition_jacobian_grad=args.policy_transition_jacobian_grad,
       num_batches=args.policy_updates,
       critic_epochs=args.critic_epochs,
       critic_minibatches=args.critic_minibatches,

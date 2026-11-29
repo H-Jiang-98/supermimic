@@ -15,6 +15,11 @@ from pathlib import Path
 
 from supermimic.eit_methods import BASELINES, LOCAL_METHODS
 
+JACOBIAN_GRAD_OPTIONS = (
+  "cov_fit_transition_jacobian_grad",
+  "policy_transition_jacobian_grad",
+)
+
 
 @dataclass(frozen=True)
 class Paths:
@@ -59,7 +64,11 @@ def _training_args(settings: dict) -> list[str]:
     if name == "max_episode_steps" and (type(value) is not int or value < 1):
       raise ValueError("training.max_episode_steps must be a positive integer")
     flag = "--" + name.replace("_", "-")
-    if name in ("eager", "policy_cuda_graphs", "stepwise_motion_encoder"):
+    if name in JACOBIAN_GRAD_OPTIONS:
+      if type(value) is not bool:
+        raise ValueError(f"{name} must be a boolean")
+      args.append(flag if value else "--no-" + name.replace("_", "-"))
+    elif name in ("eager", "policy_cuda_graphs", "stepwise_motion_encoder"):
       if type(value) is not bool:
         raise ValueError(f"training.{name} must be a boolean")
       if value:
@@ -164,7 +173,6 @@ def plan(config: dict, base: Path):
   environment, motion, output = resolve_paths(config["paths"], base)
   init_template = config["paths"].get("initialization_file", "")
   checkpoint_root = base / Path(config["paths"]["checkpoint_root"]).expanduser()
-  common = worker_command(config, environment, motion)
   methods = config["methods"]
   if not methods or set(methods) - set(LOCAL_METHODS):
     raise ValueError("Unknown or empty EIT method selection")
@@ -179,7 +187,7 @@ def plan(config: dict, base: Path):
   ]
   if any(isinstance(entries, list) and not entries for entries in methods.values()):
     raise ValueError("Empty method variant list")
-  destinations = set()
+  runs = set()
   for group, method in jobs:
     if not isinstance(method, dict):
       raise ValueError(f"Expected table for methods.{group}")
@@ -207,8 +215,18 @@ def plan(config: dict, base: Path):
         raise ValueError("lambda_NLL must be finite and nonnegative")
       weight = float(weight) or 0.0
       suffix = "-lambda-" + str(weight).removesuffix(".0")
-    if set(method) - {"residual_actor", "lambda_NLL"} != {"gpus", "seeds"}:
+    if set(method) - {"residual_actor", "lambda_NLL", *JACOBIAN_GRAD_OPTIONS} != {
+      "gpus",
+      "seeds",
+    }:
       raise ValueError(f"[methods.{group}] requires gpus and seeds")
+    training = config["training"] | {
+      k: method[k] for k in JACOBIAN_GRAD_OPTIONS if k in method
+    }
+    common = worker_command(config | {"training": training}, environment, motion)
+    cov_grad, policy_grad = (training.get(k, True) for k in JACOBIAN_GRAD_OPTIONS)
+    if any(k in training for k in JACOBIAN_GRAD_OPTIONS):
+      suffix += f"-covjac-{'on' if cov_grad else 'off'}-policyjac-{'on' if policy_grad else 'off'}"
     gpus = _indices(method["gpus"], f"methods.{group}.gpus")
     seeds = _indices(method["seeds"], f"methods.{group}.seeds")
     for i, seed in enumerate(seeds):
@@ -231,9 +249,10 @@ def plan(config: dict, base: Path):
         variant = f"{group}-{'residual' if residual else 'direct'}"
         variant += suffix
         destination = output / f"seed{seed}" / variant
-        if destination in destinations:
+        run_key = (group, seed, residual, weight, cov_grad, policy_grad)
+        if run_key in runs:
           raise ValueError(f"Duplicate EIT run: {destination}")
-        destinations.add(destination)
+        runs.add(run_key)
         train[gpu].append(
           [
             *args,

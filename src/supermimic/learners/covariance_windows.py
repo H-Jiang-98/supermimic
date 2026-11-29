@@ -34,7 +34,15 @@ def _heading_rows(valid, chunk_size, device=None):
 
 
 def posterior_nll(
-  estimator, frames, anchor, heading_rows, chunk, measurement_std, heading_std
+  estimator,
+  frames,
+  anchor,
+  heading_rows,
+  chunk,
+  measurement_std,
+  heading_std,
+  *,
+  transition_jacobian_grad=True,
 ):
   belief = anchor.detach()
   action, context = frames["action"], frames["sim_ctx"]
@@ -45,7 +53,12 @@ def posterior_nll(
   scores = []
   for step in range(measurement.shape[1]):
     belief = estimator.replay_step_kernel(
-      belief, action[:, step], context[:, step], measurement[:, step], measurement_std
+      belief,
+      action[:, step],
+      context[:, step],
+      measurement[:, step],
+      measurement_std,
+      transition_jacobian_grad=transition_jacobian_grad,
     )
     rows = heading_rows.get((chunk, step))
     if rows is not None:
@@ -151,6 +164,7 @@ def _score_chunks(
         chunk,
         std,
         heading_std,
+        transition_jacobian_grad=cfg.cov_fit_transition_jacobian_grad,
       )
       totals[1] += root.detach().double() * weight
       totals[2] += skipped
