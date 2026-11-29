@@ -137,11 +137,12 @@ class PosteriorBins:
 
 
 class EpisodeRecorder:
-  """Store independent CPU pre-action samples and the reward for the same action."""
+  """Record one episode per slot, pairing pre-action samples with rewards."""
 
   def __init__(self, num_envs):
     self.frames = [defaultdict(list) for _ in range(num_envs)]
     self.priors = {}
+    self.packets = defaultdict(list)
 
   def before(self, policy, obs, actions, active):
     state = policy.provider.state
@@ -156,14 +157,12 @@ class EpisodeRecorder:
       "time_index": state.time_index,
       "full_state": obs["full_state"],
       "sensor": policy.history[:, -1],
-      "heading": policy._packet[0],
-      "heading_valid": policy._packet[1],
       "action": actions,
       "sim_ctx": state.context,
       "true_goal": goal,
     }
-    if len(policy._packet) == 4:
-      values.update(xy=policy._packet[2], xy_valid=policy._packet[3])
+    for name, tensor in policy._packet.items():
+      self.packets[name].append(tensor.detach().clone())
     rows = active.nonzero().flatten().tolist()
     for name, tensor in values.items():
       for row, value in zip(rows, tensor[active].detach().cpu(), strict=True):
@@ -192,11 +191,18 @@ class EpisodeRecorder:
       self.frames[row]["reward"].append(reward[row].detach().cpu().clone())
 
   def episodes(self, records):
+    # Every slot starts on the first tick and stops at its first termination.
+    # Transfer the small packet channels once, then trim each slot to its length.
+    packets = {name: torch.stack(values).cpu() for name, values in self.packets.items()}
     return [
       {
         **record,
         **self.priors[row],
         **{key: torch.stack(values) for key, values in self.frames[row].items()},
+        **{
+          name: values[: record["length"], row].clone()
+          for name, values in packets.items()
+        },
       }
       for row, record in enumerate(records)
     ]

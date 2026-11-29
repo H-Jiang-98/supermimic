@@ -632,6 +632,22 @@ def test_missing_truth_critic_score_remains_pending(tmp_path, monkeypatch):
   assert "A: independent truth-input critic score missing" in report["pending"]
 
 
+def test_different_scoring_reward_keeps_critic_audit_pending(tmp_path, monkeypatch):
+  fixture(tmp_path, monkeypatch)
+  path = tmp_path / "diagnostics/A/8-truth/offline.json"
+  offline = json.loads(path.read_text())
+  critic = offline["critic"]
+  critic["reward_matches_training"] = False
+  for name in ("raw_value_error", "bootstrap_value_error"):
+    critic[name].update(samples=0, bias=None, mae=None, rmse=None)
+  write(path, offline)
+  report = build_report(tmp_path)
+  assert report["status"] == "pending" and not report["failures"]
+  assert (
+    report["supplementary"]["A_truth_critic_status"] == "unscorable_reward_mismatch"
+  )
+
+
 @pytest.mark.parametrize("damage", ["samples", "censored_samples", "reason"])
 def test_critic_censoring_is_checked_against_recorded_episodes(
   tmp_path, monkeypatch, damage

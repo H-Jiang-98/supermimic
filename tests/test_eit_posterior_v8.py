@@ -37,3 +37,16 @@ def test_vertical_heading_keeps_xy_and_zero_hz_has_no_packets():
   assert cal[-3, 0] == 2 and cal[-2, 0] == 2 and cal[-1, 0] == 0
   assert np.isnan(metrics["xy_yaw_nees_per_dim"])
   assert packet["fused"] == 0 and set(ages) == {-1}
+
+
+def test_nis_uses_the_recorded_std_for_each_fused_packet():
+  for width, std_column in ((82, 81), (86, 84)):
+    data = np.zeros((4, width), np.float32)
+    data[:, :9] = data[:, 15:24] = np.eye(3).ravel()
+    data[:, 30:75] = np.eye(9)[np.tril_indices(9)]
+    data[:2, 75:78] = 1
+    data[:2, 79:81] = [0.1, 0.3]
+    data[:3, std_column] = [0.02, 0.2, 0.1]
+    _, _, packet, _, _ = score(data, 0.02, 50, [0.02, 0.2])
+    expected = np.sum(0.3**2 / (0.1**2 + np.square([0.02, 0.2])))
+    np.testing.assert_allclose(packet["nis_sum"], expected, rtol=1e-6)

@@ -60,6 +60,15 @@ B/C critic 结构和共享初值相同，A 不读取 belief。
 
 actor 目标和全局骨盆奖励使用固定 episode 参考对齐。
 身体形态奖励按评分时真实根的水平位置和 yaw 重新对齐参考。
+`reward_version = "v2"`（默认）按同一相对 yaw 旋转参考身体线速度和角速度，再与机器人各刚体的世界系速度比较。`v1` 直接比较世界系速度。仿真采集使用当前机器人根姿态，想象 rollout 使用预测根姿态。
+
+EIT 训练 TOML 的 `[reward]` 表列出八项权重和默认值。权重为零可关闭单项，动作变化与关节超限使用带符号的惩罚权重。普通训练使用 `[runner.reward]`，也兼容旧的 `[env.rewards.*]` 权重和标准差写法。显式命令行参数覆盖 TOML，即使传入的值恰好等于默认值。
+
+W&B 的 `runner_cfg.reward` 和 `training.pt` 的 `runner_config.reward` 保存版本、实际权重及各跟踪项的标准差。续训沿用 checkpoint，未记录奖励配置的旧 checkpoint 按 v1 和历史默认值解释。回放未记录版本的旧 W&B run 时，按 v1 恢复 `env_cfg.rewards` 中保存的权重和标准差，缺失字段才使用历史默认值。
+
+单模型 `eval_eit` 默认沿用训练奖励，`--standard-reward` 使用 v2 默认权重。批量对比与 tracking study 使用这套固定评分标准，后者的 manifest 包含评分配置以区分历史缓存。
+
+`diagnose_eit` 始终用训练奖励计算 actor 梯度，用录制时的奖励比较仿真和想象回报。录制奖励与训练奖励不一致时，报告将 `reward_matches_training` 标为 `false`，并跳过 critic 与这些回报之间的误差统计。
 动作执行满一个控制步后，以推进后的机器人状态对照选动作时的参考帧计算奖励。
 真实环境先刷新刚体位姿/速度，再计算终止与奖励，最后自动 reset 和更新参考。
 

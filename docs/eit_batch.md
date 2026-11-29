@@ -27,7 +27,7 @@
 
 `seen` 使用训练中见过的 motion，训练、验证、测试各自使用独立 seed。`heldout_clip` 要求训练、验证和测试的片段互不重叠。`heldout_subject` 还要求三个集合的 subject 互不重叠。程序用加载后的参考张量摘要识别同一个 clip，训练文件列表按采集时实际展开的顺序填写。
 
-冻结清单时会在指定设备上加载各文件，登记原始文件 SHA-256、参考张量摘要、完整评估环境配置（含 reset 扰动、域随机化、终止阈值、奖励、物理求解、动作和观察配置）、prior、测量噪声、控制周期及实际超时步数。显示设置不参与冻结，seed 和环境数量单独登记。每个场景从第 0 帧运行，每个环境贡献一个首 episode。使用自定义 prior 或测量噪声时，将存档中的配置填入顶层 `initial_prior` 和 `measurement_noise`。
+冻结清单时会在指定设备上加载各文件，登记原始文件 SHA-256、参考张量摘要、完整评估环境配置（含 reset 扰动、域随机化、终止阈值、奖励、物理求解、动作和观察配置）、prior、测量噪声、控制周期及实际超时步数。显示设置不参与冻结，seed 和环境数量单独登记。每个场景从第 0 帧运行，每个环境贡献一个首 episode。初始 prior 默认跟随候选 checkpoint；可用顶层 `initial_prior` 要求所有候选使用同一个 prior。自定义测量噪声填入 `measurement_noise`。
 
 ```bash
 .venv/bin/python -m supermimic.scripts.batch_eval_eit freeze --spec study.json --manifest logs/eit-v6/manifest.json

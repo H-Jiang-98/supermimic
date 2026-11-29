@@ -7,6 +7,7 @@ belief = "logs/eit_v8_Lafan_h32_2048envs_3method_stride1_50k/seed2027/belief-res
 belief_nll1 = "logs/eit_v8_Lafan_h32_2048envs_belief_NLLsweep_stride1/seed2027/belief-residual-lambda-1/training.pt"
 
 [study]
+heading_std = [0.08] # 弧度
 external_measurement_hz = [0, 0.5, 2, 5] # 逐档评估；也可写单个频率，如 2.5。
 motion_files = [
   "data/motions/dance1_subject1.npz",

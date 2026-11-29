@@ -1,4 +1,29 @@
-"""External measurement rates for the 50 Hz EIT control loop."""
+"""External sensing configuration for EIT training and evaluation."""
+
+import math
+
+
+def noise_range(value, name):
+  """Canonical TOML representation: one fixed std or two uniform endpoints."""
+  values = value if isinstance(value, (tuple, list)) else [value]
+  if (
+    len(values) not in (1, 2)
+    or any(
+      type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in values
+    )
+    or values[0] > values[-1]
+  ):
+    raise ValueError(
+      f"{name} requires one or two ordered, finite, positive standard deviations"
+    )
+  return [float(values[0])] if values[0] == values[-1] else list(map(float, values))
+
+
+def study_noise(settings):
+  return {
+    name: noise_range(settings.get(name, default), name)
+    for name, default in (("heading_std", 0.08), ("xy_std", 0.05))
+  }
 
 
 def measurement_hz(value):
@@ -17,6 +42,10 @@ def training_frequency_range(value):
   lo, hi = map(measurement_hz, value)
   if lo > hi:
     raise ValueError("training.external_measurement_hz requires min <= max")
+  if lo == 0 < hi:
+    raise ValueError(
+      "training.external_measurement_hz requires a positive lower bound for log-uniform sampling"
+    )
   return lo, hi
 
 
@@ -26,3 +55,12 @@ def study_frequencies(value):
   if not rates or len(set(rates)) != len(rates):
     raise ValueError("study.external_measurement_hz requires distinct, nonempty rates")
   return rates
+
+
+def single_study_frequency(settings):
+  if "external_measurement_hz" not in settings:
+    return None
+  rates = study_frequencies(settings["external_measurement_hz"])
+  if len(rates) != 1:
+    raise ValueError("This evaluation requires a single measurement frequency")
+  return rates[0]

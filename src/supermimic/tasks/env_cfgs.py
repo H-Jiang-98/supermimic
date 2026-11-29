@@ -22,8 +22,16 @@ from supermimic.representations import (
   motion_anchor_window,
   motion_goal_window,
 )
+from supermimic.reward_config import (
+  REWARD_WEIGHTS,
+  TrackingRewardCfg,
+)
 from supermimic.utils.helpers import rotation_error_magnitude
-from supermimic.utils.tracking_reward import _reanchor_targets
+from supermimic.utils.tracking_reward import (
+  _reanchor_targets,
+  body_heading_rotation,
+  rotate_body_vectors,
+)
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
@@ -175,7 +183,7 @@ def current_body_pose_reward(
 ) -> torch.Tensor:
   """Re-anchor at reward evaluation, after physics and before command advancement."""
   cmd = cast(MotionCommand, env.command_manager.get_term(command_name))
-  pos, rot = _reanchor_targets(
+  pos, rot, _ = _reanchor_targets(
     cmd.body_pos_w, cmd.body_quat_w, cmd.robot_anchor_pos_w, cmd.robot_anchor_quat_w
   )
   bodies = [
@@ -190,6 +198,70 @@ def current_body_pose_reward(
   else:
     error = (cmd.robot_body_pos_w[:, bodies] - pos[:, bodies]).square().sum(-1)
   return torch.exp(-error.mean(-1) / std**2)
+
+
+def current_body_velocity_reward(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  std: float,
+  angular: bool,
+  reward_version: str,
+  body_names: tuple[str, ...] | None = None,
+) -> torch.Tensor:
+  """Compare body velocities after rotating the reference to the current heading."""
+  cmd = cast(MotionCommand, env.command_manager.get_term(command_name))
+  if angular:
+    target, actual = cmd.body_ang_vel_w, cmd.robot_body_ang_vel_w
+  else:
+    target, actual = cmd.body_lin_vel_w, cmd.robot_body_lin_vel_w
+  if body_names is not None:
+    bodies = [i for i, name in enumerate(cmd.cfg.body_names) if name in body_names]
+    target, actual = target[:, bodies], actual[:, bodies]
+  if reward_version == "v2":
+    heading = body_heading_rotation(cmd.robot_anchor_quat_w, cmd.anchor_quat_w)
+    target = rotate_body_vectors(heading, target)
+  error = (actual - target).square().sum(-1)
+  return (-error.mean(-1) / std**2).exp()
+
+
+def validate_tracking_reward(manager, reward: TrackingRewardCfg) -> None:
+  """Check resolved simulation terms once before binding the imagined reward."""
+  for name in REWARD_WEIGHTS:
+    term = manager.get_term_cfg(name)
+    expected = {"weight": getattr(reward, name)}
+    actual = {"weight": term.weight}
+    if hasattr(reward.std, name):
+      expected["std"] = getattr(reward.std, name)
+      actual["std"] = term.params.get("std")
+    if name in ("motion_body_lin_vel", "motion_body_ang_vel"):
+      expected["angular"] = name == "motion_body_ang_vel"
+      actual["angular"] = term.params.get("angular")
+      expected["reward_version"] = reward.reward_version
+      actual["reward_version"] = term.params.get("reward_version")
+      if term.func is not current_body_velocity_reward:
+        raise ValueError(
+          f"Unexpected simulation reward function for {name}: {term.func}"
+        )
+    for field, value in expected.items():
+      if actual[field] != value:
+        raise ValueError(
+          f"Reward mismatch for {name}.{field}: simulation={actual[field]!r}, runner={value!r}. "
+          "Apply configure_tracking_reward before creating the simulation."
+        )
+
+
+def configure_tracking_reward(cfg: ManagerBasedRlEnvCfg, reward: TrackingRewardCfg):
+  for name in REWARD_WEIGHTS:
+    term = cfg.rewards[name]
+    term.weight = getattr(reward, name)
+    if hasattr(reward.std, name):
+      term.params = dict(term.params, std=getattr(reward.std, name))
+  for name, angular in (("motion_body_lin_vel", False), ("motion_body_ang_vel", True)):
+    term = cfg.rewards[name]
+    term.func = current_body_velocity_reward
+    term.params = dict(
+      term.params, angular=angular, reward_version=reward.reward_version
+    )
 
 
 def configure_estimator_env_cfg(
@@ -280,7 +352,7 @@ def gencoord_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   }
 
   cfg.rewards.pop("self_collisions", None)
-  cfg.rewards["joint_limit"].weight = -2.0
+  configure_tracking_reward(cfg, TrackingRewardCfg())
   # cfg.rewards.pop("motion_global_root_pos", None)
   # cfg.rewards.pop("motion_global_root_ori", None)
 

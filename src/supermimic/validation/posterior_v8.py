@@ -10,20 +10,32 @@ from supermimic.utils.lie_state import heading_measurement
 from supermimic.validation.nominal import atomic_npz, tracking_digest
 
 # Compact state record: truth and mean R,p,v, lower triangle of RPV9, packet data.
-WIDTH = 81
+HEADING_WIDTH = 81
+PLANAR_WIDTH = HEADING_WIDTH + 3
 TRIL = torch.tril_indices(9, 9)
 
 
 class RootHistory:
   def __init__(self, plans, device, planar=False):
     self.planar = planar
-    self.rows = [np.empty((n + 1, WIDTH + 3 * planar), np.float32) for n in plans]
+    width = PLANAR_WIDTH + 2 if planar else HEADING_WIDTH + 1
+    self.rows = [np.empty((n + 1, width), np.float32) for n in plans]
     self.indices = TRIL.to(device)
     self.pending = []
     self.start = 0
 
   def append(
-    self, truth, pre, post, estimator, scheduled, noise, applied, xy_applied=None
+    self,
+    truth,
+    pre,
+    post,
+    estimator,
+    scheduled,
+    noise,
+    applied,
+    xy_applied=None,
+    heading_std=None,
+    xy_std=None,
   ):
     angle, usable = heading_measurement(truth.rotation, noise)
     before, defined = heading_measurement(pre.mean.rotation, torch.zeros_like(noise))
@@ -45,6 +57,15 @@ class RootHistory:
       if xy_applied is None:  # Terminal proprioceptive update.
         xy_applied = torch.zeros_like(applied)
       packet = torch.cat((packet, xy_applied[:, None], pre.mean.position[:, :2]), -1)
+    # The terminal proprioceptive-only row has no external packet.
+    stds = [heading_std] + ([xy_std] if self.planar else [])
+    packet = torch.cat(
+      (
+        packet,
+        *(torch.zeros_like(noise[:, None]) if v is None else v[:, None] for v in stds),
+      ),
+      -1,
+    )
     fields = []
     for state in (truth, post.mean):
       fields.extend((state.rotation.flatten(1), state.position, state.velocity))
@@ -88,12 +109,16 @@ def read_states(output, manifest, scenario, status, frames):
       raise ValueError(f"Mismatched posterior for {scenario}")
     data = f["states"]
     dt = float(f["dt"])
-    if (
-      data.shape != (len(frames) + 1, WIDTH + 3 * ("xy_std" in manifest))
-      or not np.isfinite(dt)
-      or dt <= 0
-    ):
+    planar = "xy_std" in manifest
+    width = PLANAR_WIDTH if planar else HEADING_WIDTH
+    if manifest["root_posterior"].endswith("-v2"):
+      width += 1 + planar
+    if data.shape != (len(frames) + 1, width) or not np.isfinite(dt) or dt <= 0:
       raise ValueError(f"Invalid posterior shape or timestep for {scenario}")
+    if manifest["root_posterior"].endswith("-v2"):
+      std = data[:-1, -(1 + planar) :]
+      if not (np.isfinite(std) & (std > 0)).all():
+        raise ValueError(f"Invalid packet standard deviations for {scenario}")
     if not np.isfinite(data[:, :78]).all():
       raise ValueError(f"Nonfinite state for {scenario}")
     return data, dt

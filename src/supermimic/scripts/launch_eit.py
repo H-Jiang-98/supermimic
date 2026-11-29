@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from supermimic.eit_methods import METHODS, POLICY_VERSIONS
-from supermimic.measurement_frequency import training_frequency_range
+from supermimic.initial_prior import InitialPriorConfig
+from supermimic.measurement_frequency import noise_range, training_frequency_range
+from supermimic.reward_config import REWARD_WEIGHTS, TrackingRewardCfg
 
 JACOBIAN_GRAD_OPTIONS = (
   "cov_fit_transition_jacobian_grad",
@@ -71,7 +73,9 @@ def _training_args(settings: dict) -> list[str]:
       args.extend([f"--heading-min-hz={lo}", f"--heading-max-hz={hi}"])
       continue
     flag = "--" + name.replace("_", "-")
-    if name == "store_compact_cov" or name in JACOBIAN_GRAD_OPTIONS:
+    if name in ("xy_std", "heading_std"):
+      args.extend([flag, *map(str, noise_range(value, name))])
+    elif name == "store_compact_cov" or name in JACOBIAN_GRAD_OPTIONS:
       if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
       args.append(flag if value else "--no-" + name.replace("_", "-"))
@@ -164,20 +168,48 @@ def worker_command(config: dict, environment: Path, motion: Path) -> list[str]:
     *_training_args(validation),
   ]
   for name, value in config.get("initial_belief", {}).items():
-    common.extend(_training_args({"prior_" + name: value}))
+    flag = "--prior-" + name.replace("_", "-")
+    if isinstance(value, list):
+      common.extend([flag, *map(str, value)])
+    else:
+      common.append(f"{flag}={value}")
+  reward = config.get("reward", {})
+  if not isinstance(reward, dict) or reward.keys() - {
+    "reward_version",
+    *REWARD_WEIGHTS,
+  }:
+    raise ValueError("Unknown [reward] settings")
+  TrackingRewardCfg(**reward)
+  for name, value in reward.items():
+    flag = (
+      "reward-version"
+      if name == "reward_version"
+      else "reward-" + name.replace("_", "-")
+    )
+    common.append(f"--{flag}={value}")
   if "env" in config:
     common.extend(_mujoco_args(config["env"]))
   return common
 
 
 def plan(config: dict, base: Path):
-  if set(config) - {"env", "wm validation", "initial_belief"} != {
+  if set(config) - {"env", "wm validation", "initial_belief", "reward"} != {
     "paths",
     "training",
     "methods",
   } or not all(isinstance(table, dict) for table in config.values()):
     raise ValueError("Expected [paths], [training] and [methods] tables")
   environment, motion, output = resolve_paths(config["paths"], base)
+  # Older configs may forward scalar --prior-* options through [training].
+  training = dict(config["training"])
+  prior_settings = {
+    name: training.pop("prior_" + name)
+    for name in InitialPriorConfig.names
+    if "prior_" + name in training
+  }
+  prior_settings.update(config.get("initial_belief", {}))
+  prior = InitialPriorConfig.from_settings(prior_settings)
+  config = {**config, "training": training, "initial_belief": prior_settings}
   init_template = config["paths"].get("initialization_file", "")
   checkpoint_root = base / Path(config["paths"]["checkpoint_root"]).expanduser()
   methods = config["methods"]
@@ -244,7 +276,7 @@ def plan(config: dict, base: Path):
         if not init.is_file():
           raise ValueError(f"Missing paths.initialization_file for seed {seed}: {init}")
       else:
-        init = output / "init" / f"seed{seed}.pt"
+        init = output / "init" / f"seed{seed}{prior.initialization_suffix}.pt"
       args = [*common, "--seed", str(seed), "--initialization", str(init)]
       if not init_template:
         seed_jobs.setdefault(seed, (gpu, args))

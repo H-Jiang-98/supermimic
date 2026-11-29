@@ -6,6 +6,10 @@ import pytest
 import torch
 
 from supermimic.belief import BeliefState
+from supermimic.collection_observations import (
+  CollectionObservations,
+  fuse_recorded_packet,
+)
 from supermimic.learners.covariance_windows import _heading_rows, posterior_nll
 from supermimic.utils.lie_state import LieState, boxplus, reset_jacobian, so3_exp
 from supermimic.validation.metrics import posterior_values
@@ -80,6 +84,9 @@ def test_full_replay_successor_matches_online_posterior():
   loop = v8_training(buffer_size=8, version="v9", store_compact_cov=False)
   runner = loop.runner
   runner.cfg.heading_rate_hz = (50.0, 50.0)
+  runner.cfg.xy_std = (0.01, 0.09)
+  runner.cfg.heading_std = (0.02, 0.20)
+  runner.collection_observations = CollectionObservations(runner.cfg, "cpu", 37)
   # Keep model normalization fixed throughout this online/replay parity check.
   loop.refresh_collection()
   for _ in range(5):
@@ -103,7 +110,7 @@ def test_full_replay_successor_matches_online_posterior():
     _heading_rows(valid, len(starts)),
     0,
     estimator.measurement_config.standard_deviations(29, dtype=frames["xy"].dtype),
-    frames["xy"].new_tensor(runner.cfg.external_std),
+    None,
   )
   assert skipped == 0
   torch.testing.assert_close(score, expected, atol=2e-5, rtol=2e-5)
@@ -124,3 +131,39 @@ def test_compact_replay_rejects_matching_collector_offsets_changed_after_collect
   torch.testing.assert_close(cache.default_joint_pos, saved_offsets)
   with pytest.raises(ValueError, match="Cannot change compact replay calibration"):
     runner.configure_belief_filter()
+
+
+@pytest.mark.parametrize("compact", [True, False])
+@pytest.mark.parametrize("version", ["v8", "v9"])
+def test_replay_with_recorded_stds_recovers_online_posterior(compact, version):
+  loop = v8_training(buffer_size=8, version=version, store_compact_cov=compact)
+  runner = loop.runner
+  runner.cfg.heading_rate_hz = (50, 50)
+  runner.cfg.xy_std = (0.01, 0.09)
+  runner.cfg.heading_std = (0.02, 0.20)
+  runner.collection_observations = CollectionObservations(runner.cfg, "cpu", 7)
+  loop.refresh_collection()
+  online = []
+  for _ in range(4):
+    runner.step()
+    online.append(runner.posterior_provider.state.belief.index([0]))
+  replay = runner.replay_buffer
+  prior, frames = replay.episode_prefix(runner._episode_id[0].item(), 3)
+  estimator = runner.posterior_provider.estimator
+  belief = prior.index(None)
+  assert frames["heading_std"].unique().numel() == 4
+  for t, expected in enumerate(online):
+    if t:
+      belief = estimator.predict(
+        belief, frames["action"][t - 1 : t], frames["sim_ctx"][t - 1 : t]
+      )
+    belief = estimator.correct(belief, frames["actor_obs"][t : t + 1, :64])
+    belief = fuse_recorded_packet(estimator, belief, frames, slice(t, t + 1), None)
+    torch.testing.assert_close(belief.mean.to_full(), expected.mean.to_full())
+    torch.testing.assert_close(belief.covariance, expected.covariance)
+    # Compact anchors retain the exact root marginal at storage precision.
+    _, anchor = replay.covariance_windows(torch.tensor([[0, t]]), 0)
+    torch.testing.assert_close(anchor.mean.position, expected.mean.position)
+    torch.testing.assert_close(
+      anchor.covariance[:, :9, :9], expected.covariance[:, :9, :9]
+    )

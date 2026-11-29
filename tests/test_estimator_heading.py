@@ -101,7 +101,9 @@ def test_missing_heading_skips_update_and_partial_reset_fuses_current_packet_onc
     context=context,
   )
   baseline = provider.prepare(**args)
-  with patch.object(provider.estimator, "correct_heading", side_effect=AssertionError):
+  with patch.object(
+    provider.estimator, "correct_heading_kernel", side_effect=AssertionError
+  ):
     missing = provider.prepare(
       **args,
       heading=torch.full((3,), float("nan")),
@@ -196,7 +198,8 @@ def test_packet_generator_filters_truth_and_noise_and_counts_only_scheduled():
   state = replace(belief.mean, rotation=rotation)
   reset, time = torch.ones(3, dtype=torch.bool), torch.ones(3, dtype=torch.long)
   with patch("torch.randn", return_value=torch.tensor([0.0, float("inf"), 0.0])):
-    yaw, valid = source.packet(state, reset, time, 1.0)
+    packet = source.packet(state, reset, time, 1.0)
+  yaw, valid = packet["heading"], packet["heading_valid"]
   assert valid.tolist() == [False, False, True]
   assert torch.isfinite(yaw).all() and yaw[:2].eq(0).all()
   assert source.heading_skips.tolist() == [2, 0]
@@ -226,9 +229,10 @@ def test_collection_retry_counts_invalid_heading_only_once():
     patch.object(
       source,
       "packet",
-      return_value=(
-        torch.zeros(2, dtype=torch.float64),
-        torch.ones(2, dtype=torch.bool),
+      return_value=dict(
+        heading=torch.zeros(2, dtype=torch.float64),
+        heading_valid=torch.ones(2, dtype=torch.bool),
+        heading_std=torch.full((2,), 0.05, dtype=torch.float64),
       ),
     ) as generate,
     patch.object(estimator, "correct", side_effect=vertical),

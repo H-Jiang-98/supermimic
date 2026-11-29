@@ -53,14 +53,14 @@ z_heading,t = wrap(yaw_truth,t + εt)
 wrap(a) = atan2(sin(a), cos(a))
 ```
 
-默认 `heading_std = 0.05 rad`，约为 `2.86°`；滤波使用的测量方差为 `0.0025 rad²`。该测量与经过 episode 初始对齐的参考轨迹共用世界系航向基准。它描述机器人实际朝向；机器人相对参考的 yaw 偏差仍由 posterior 与参考之间的跟踪误差表达。
+训练默认逐包均匀抽取 0.02–0.20 rad 的航向标准差，评估默认固定为 0.08 rad。滤波使用该包标准差的平方作为测量方差。该测量与经过 episode 初始对齐的参考轨迹共用世界系航向基准。它描述机器人实际朝向；机器人相对参考的 yaw 偏差仍由 posterior 与参考之间的跟踪误差表达。
 
 **一个 episode 内何时有测量。** 每个环境独立维护航向调度，在该环境 reset 时决定本 episode 的缺测状态、频率和相位，此后保持到下一次 reset。
 
 | 配置或变量 | 默认值／分布 | 含义 |
 |---|---|---|
 | `heading_dropout_probability` | `0.25` | 以此概率将整个 episode 的航向频率设为零 |
-| 非缺测 episode 的频率 `f` | `Uniform(0.5, 5.0) Hz` | 每个 episode 采样一次固定频率 |
+| 非缺测 episode 的频率 `f` | `LogUniform(0.5, 5.0) Hz` | 每个 episode 采样一次固定频率 |
 | 起始相位 `φ` | `Uniform(0, 1)` | 一个周期内的随机相位，使各环境的到包时刻错开 |
 | 控制周期 `dt` | `0.02 s` | 在 50 Hz 控制步上判断本步是否收到包 |
 
@@ -83,6 +83,8 @@ heading_valid,t = (f > 0) and
 4. 构造当前 102 维 actor 帧，追加到历史，计算动作 `a[t]`。
 5. 在 `env.step(a[t])` 前复制当前状态、观测、动作和需要保存的 posterior；环境步进完成后，将这些数据连同转移的终止标记提交到 replay。
 
+训练 TOML 的 `[initial_belief]` 支持逐轴设置初始标准差。举例，`attitude = [0.02, 0.03, 0.10]` 按 roll、pitch、yaw 排列，单位为弧度，表示绕机体局部轴的小角度误差。`position = [0.05, 0.05, 0.01]` 按机体局部 x、y、z 排列，单位为米。每项也可写一个标量供三轴共用。v8 和 v9 都在 episode 重置时使用同一组标准差生成先验均值扰动与初始协方差。评估从 checkpoint 读取这些值。
+
 新 episode 的第一步从初始化 prior 开始，先融合本体观测，再按有效标记融合航向；不会从上一 episode 预测过来。三组真实采集都执行上述在线滤波并记录 posterior。mean/belief 的当前跟踪误差使用步骤 3 之后的 posterior mean；GT 的当前误差独立使用本帧加噪真值。belief 的 FiLM 还使用当前 posterior 投影后的协方差。
 
 航向更新的创新为 `wrap(z_heading − yaw(posterior_mean))`。例如预测为 `179°`、测量为 `−179°` 时，创新是 `+2°`。平方根更新根据该创新和航向 Jacobian 修正完整 belief，再通过 Lie reset 将协方差转换到修正后均值的局部坐标。航向直接约束朝向，也可以通过已有交叉协方差影响其他状态；它本身没有提供绝对位置测量。
@@ -95,7 +97,7 @@ heading_valid,t = (f > 0) and
 |---|---|---|
 | `actor_obs` | 本帧实际使用的带噪本体观测 64 维与上一执行动作 29 维 | 恢复原始传感／动作历史，不重新加噪 |
 | `tracking_error` | 当时算出的 SE(3) 位姿误差 6 维与机体线速度误差 3 维 | 与 `actor_obs` 拼成完整 102 维帧 |
-| `heading`、`heading_valid` | 本帧航向值及有效标记 | 保留测量记录；恢复已融合的 posterior 时不再次使用它更新滤波器 |
+| `heading`、`heading_valid`、`heading_std` | 本帧航向值、有效标记及标准差 | 保留测量记录；恢复已融合的 posterior 时不再次使用它更新滤波器 |
 | `episode_id`、`time_index` | 轨迹身份与 episode 内控制步编号 | 确认历史连续性、reset 边界和 posterior 所属帧 |
 | `motion_time`、参考对齐 | motion clip 中的参考帧及 episode 固定对齐 | 恢复与采集一致的参考坐标系，构造当前和未来参考 |
 | 真值 `state`、执行 `action`、ξ、终止标记 | 真实转移及其边界 | 拟合 world model、构造想象起点与 privileged critic 信息 |

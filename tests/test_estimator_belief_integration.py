@@ -684,14 +684,40 @@ def test_training_segments_follow_overwrites_and_independent_resets(monkeypatch)
   assert torch.equal(torch.random.get_rng_state(), rng)
 
 
-def test_gaussian_prior_uses_every_right_local_block_and_configured_variance():
+@pytest.mark.parametrize(
+  "attitude,position",
+  [
+    (0.004, 0.009),
+    ([0.01, 0.02, 0.03], [0.04, 0.05, 0.06]),
+  ],
+)
+def test_gaussian_prior_uses_every_right_local_block_and_configured_variance(
+  attitude, position
+):
   _, batch, _ = setup_env()
   truth = LieState.from_full(batch["state"]).to(torch.float64)
-  prior = GaussianStatePrior((0.004, 0.009, 0.03, 0.02, 0.008, 0.04))
+  from supermimic.utils.lie_state import so3_exp
+
+  truth = replace(
+    truth,
+    rotation=so3_exp(truth.position.new_tensor([0.9, -0.65, 1.2])).expand_as(
+      truth.rotation
+    ),
+  )
+  prior = GaussianStatePrior.from_settings(dict(attitude=attitude, position=position))
   generator = torch.Generator().manual_seed(71)
   sample = prior.sample(truth, generator=generator)
-  std = torch.tensor(prior.std, dtype=torch.float64).repeat_interleave(
-    torch.tensor([3, 3, 3, 3, 29, 29])
+
+  def axes(value):
+    return [value] * 3 if isinstance(value, float) else value
+
+  std = truth.position.new_tensor(
+    axes(attitude)
+    + axes(position)
+    + [0.20] * 3
+    + [0.12] * 3
+    + [0.006] * 29
+    + [0.30] * 29
   )
   generator.manual_seed(71)
   expected = torch.randn(BATCH, 70, generator=generator, dtype=torch.float64) * std
@@ -699,6 +725,24 @@ def test_gaussian_prior_uses_every_right_local_block_and_configured_variance():
   torch.testing.assert_close(
     sample.covariance, torch.diag(std.square()).expand(BATCH, 70, 70)
   )
+
+
+def test_isotropic_xyz_prior_preserves_checkpoint_draw_and_rng():
+  _, batch, _ = setup_env()
+  truth = LieState.from_full(batch["state"])
+  legacy = GaussianStatePrior((0.02, 0.07, 0.20, 0.12, 0.006, 0.30))
+  axes = GaussianStatePrior.from_settings(
+    dict(attitude=[0.02] * 3, position=[0.07] * 3)
+  )
+  assert legacy.std == axes.std and len(axes.std) == 6
+  old_rng, new_rng = (torch.Generator().manual_seed(112) for _ in range(2))
+  old, new = (
+    legacy.sample(truth, generator=old_rng),
+    axes.sample(truth, generator=new_rng),
+  )
+  assert torch.equal(old.mean.to_full(), new.mean.to_full())
+  assert torch.equal(old.covariance_sqrt, new.covariance_sqrt)
+  assert torch.equal(old_rng.get_state(), new_rng.get_state())
 
 
 def test_imagined_only_snapshot_restores_without_fusion_replay_or_rng(
@@ -830,7 +874,8 @@ def test_world_model_bundle_checks_stochastic_configuration_and_preserves_legacy
         wm.load_bundle(bundle)
 
 
-def test_model_bundle_restores_filter_noise_and_prior_without_online_state():
+@pytest.mark.parametrize("position", [0.02, [0.01, 0.02, 0.03]])
+def test_model_bundle_restores_filter_noise_and_prior_without_online_state(position):
   from supermimic.belief import GaussianStatePrior
   from supermimic.estimator import FilterConfig
   from supermimic.estimator_inputs import GaussianMeasurementConfig
@@ -844,7 +889,7 @@ def test_model_bundle_restores_filter_noise_and_prior_without_online_state():
 
   wm = build()
   wm.filter_config = FilterConfig(validate_numerics=True)
-  wm.initial_prior = GaussianStatePrior((0.02,) * 6)
+  wm.initial_prior = GaussianStatePrior.from_settings(dict(position=position))
   wm.representation.configure_estimator_measurement(
     GaussianMeasurementConfig(joint_position_std=0.0003)
   )

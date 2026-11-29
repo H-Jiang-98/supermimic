@@ -29,7 +29,10 @@ from tensordict import TensorDict
 
 from supermimic.belief import BeliefState
 from supermimic.belief_provider import BeliefProvider, PreparedBelief
-from supermimic.collection_observations import fuse_recorded_packet
+from supermimic.collection_observations import (
+  fuse_recorded_packet,
+  recorded_packet_schedule,
+)
 from supermimic.estimator_inputs import (
   EITInputConfig,
   EpisodeAlignment,
@@ -456,9 +459,11 @@ class WorldModelEnv(ABC):
       sensors = frames["actor_obs"]
       offsets = torch.arange(1 - self.history_length, 1, device=self.device)
       current = estimator.correct(prior.index(None).clone(), sensors[:1, :64])
-      current = fuse_recorded_packet(
-        estimator, current, frames, slice(0, 1), self.external_std
-      )
+      packets = recorded_packet_schedule(frames)
+      if packets and packets[0]:
+        current = fuse_recorded_packet(
+          estimator, current, frames, slice(0, 1), self.external_std
+        )
       next_step = 1
 
     for requested in batched(times, batch_size, strict=False):
@@ -471,9 +476,10 @@ class WorldModelEnv(ABC):
               current, frames["action"][k - 1 : k], frames["sim_ctx"][k - 1 : k]
             )
             current = estimator.correct(predicted, sensors[k : k + 1, :64])
-            current = fuse_recorded_packet(
-              estimator, current, frames, slice(k, k + 1), self.external_std
-            )
+            if packets and packets[k]:
+              current = fuse_recorded_packet(
+                estimator, current, frames, slice(k, k + 1), self.external_std
+              )
           next_step = position + 1
           means.append(current.mean.to_full())
           factors.append(current.covariance_sqrt)

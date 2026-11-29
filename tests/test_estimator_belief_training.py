@@ -146,9 +146,7 @@ class _RoundRunner(SuperMimicRunner):
       self.replay_buffer.insert(frame.select(*MODEL_REPLAY_FIELDS))
     else:
       frame["tracking_error"] = obs["history"][:, -1, 93:]
-      frame["heading"], frame["heading_valid"] = self._v8_packet[:2]
-      if len(self._v8_packet) == 4:
-        frame["xy"], frame["xy_valid"] = self._v8_packet[2:]
+      frame.update(self._v8_packet)
       self.replay_buffer.insert(
         frame,
         head_priors=self.posterior_provider.state.head_priors,

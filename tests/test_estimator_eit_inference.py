@@ -10,6 +10,7 @@ import torch
 from supermimic.critic_inputs import CRITIC_INPUT_VERSION, BeliefCritic
 from supermimic.models import ProcessNoiseConfig
 from supermimic.posterior_replay import POSTERIOR_REPLAY_VERSION
+from supermimic.reward_config import DEFAULT_TRACKING_REWARD
 from supermimic.runners.eit_inference import (
   EITPolicyAdapter,
   evaluation_config,
@@ -28,18 +29,24 @@ from supermimic.runners.supermimic_runner import (
 from supermimic.scripts.check_estimator import stationary_motion
 from supermimic.scripts.eval_eit import evaluate
 from supermimic.scripts.train_utils import create_env
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg, gencoord_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+  gencoord_env_cfg,
+)
 
 
 @contextmanager
-def physical_runner(tmp_path, group="belief"):
+def physical_runner(tmp_path, group="belief", *, reward=DEFAULT_TRACKING_REWARD):
   motion = tmp_path / "motion.npz"
   stationary_motion(motion)
   env_cfg = configure_estimator_env_cfg(gencoord_env_cfg())
+  configure_tracking_reward(env_cfg, reward)
   env_cfg.commands["motion"].motion_file = str(motion)
   env_cfg.commands["motion"].sampling_mode = "start"
   cfg = SuperMimicRunnerCfg.for_estimator_inputs(
     group,
+    reward=reward,
     dynamics_hidden_dims=(12,),
     actor_hidden_dims=(12,),
     critic_hidden_dims=(12,),
@@ -58,6 +65,30 @@ def physical_runner(tmp_path, group="belief"):
       yield runner
     finally:
       env.close()
+
+
+def test_programmatic_runner_rejects_live_reward_mismatch(tmp_path):
+  with physical_runner(tmp_path) as runner:
+    for reward, message in (
+      (replace(runner.cfg.reward, reward_version="v1"), "reward_version"),
+      (
+        replace(runner.cfg.reward, motion_body_lin_vel=2.5),
+        "motion_body_lin_vel.weight",
+      ),
+      (
+        replace(
+          runner.cfg.reward, std=replace(runner.cfg.reward.std, motion_body_pos=0.7)
+        ),
+        "motion_body_pos.std",
+      ),
+    ):
+      with pytest.raises(ValueError, match=message):
+        SuperMimicRunner(
+          runner.env,
+          replace(runner.cfg, reward=reward),
+          "SuperMimic-GenCoord-G1",
+          device="cpu",
+        )
 
 
 def runner_action(runner, obs):

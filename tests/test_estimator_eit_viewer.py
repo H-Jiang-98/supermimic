@@ -314,7 +314,11 @@ def test_local_eit_play_uses_shared_adapter_and_closes_on_viewer_error(
     "stage": "policy",
     "replay_mode": "full",
   }
-  runner_cfg = SimpleNamespace(representation="gencoord")
+  from supermimic.reward_config import TrackingRewardCfg
+
+  runner_cfg = SimpleNamespace(
+    representation="gencoord", reward=TrackingRewardCfg(reward_version="v1")
+  )
   actor, wm, env = Mock(), Mock(), Mock()
   api = Mock(side_effect=AssertionError("Local playback must not contact W&B"))
   monkeypatch.setattr("wandb.Api", api)
@@ -347,5 +351,6 @@ def test_local_eit_play_uses_shared_adapter_and_closes_on_viewer_error(
   env_cfg = make_env.call_args.kwargs["cfg"]
   assert env_cfg.observations["actor"].enable_corruption is False
   assert env_cfg.commands["motion"].fixed_reference_alignment
+  assert env_cfg.rewards["motion_body_lin_vel"].params["reward_version"] == "v1"
   assert viewer.call_args.kwargs["eit_adapter"] is adapter
   env.close.assert_called_once_with()

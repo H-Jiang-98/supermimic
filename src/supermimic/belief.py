@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
 
 from supermimic.estimator_inputs import PosteriorInput
+from supermimic.initial_prior import InitialPriorConfig
 from supermimic.utils.lie_state import (
   STATE_LAYOUT_VERSION,
   TANGENT_DIM,
@@ -143,30 +143,20 @@ def to_actor_input(belief: BeliefState) -> PosteriorInput:
 
 
 @dataclass(frozen=True)
-class GaussianStatePrior:
+class GaussianStatePrior(InitialPriorConfig):
   """Initialization noise in right-local theta, rho, nu, omega, q, qdot units."""
-
-  std: tuple[float, ...] = (0.03, 0.03, 0.20, 0.12, 0.006, 0.30)
-
-  names = (
-    "attitude",
-    "position",
-    "body_linear_velocity",
-    "angular_velocity",
-    "joint_position",
-    "joint_velocity",
-  )
-
-  def __post_init__(self):
-    if len(self.std) != 6 or any(not math.isfinite(s) or s <= 0 for s in self.std):
-      raise ValueError("Initial prior requires six finite positive standard deviations")
 
   def sample(
     self, truth: LieState, *, generator: torch.Generator | None = None
   ) -> BeliefState:
     truth.validate()
+    linear, angular, joints, joint_rates = self.std[-4:]
     std = truth.position.new_tensor(
-      [s for s, n in zip(self.std, (3, 3, 3, 3, 29, 29), strict=True) for _ in range(n)]
+      self.pose_axes
+      + (linear,) * 3
+      + (angular,) * 3
+      + (joints,) * 29
+      + (joint_rates,) * 29
     )
     if not (torch.isfinite(std.square()) & (std.square() > 0)).all():
       raise ValueError("Prior variances must be representable in the state dtype")

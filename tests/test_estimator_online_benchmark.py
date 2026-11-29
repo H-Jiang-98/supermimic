@@ -159,11 +159,16 @@ def test_benchmark_releases_loaded_checkpoint_before_warmup(monkeypatch, tmp_pat
     return saved, "checkpoint-digest"
 
   actor = torch.nn.Linear(1, 1)
-  cfg = SimpleNamespace(estimator_inputs=SimpleNamespace(group="A"))
+  from supermimic.reward_config import TrackingRewardCfg
+  from supermimic.tasks.env_cfgs import gencoord_env_cfg
+
+  cfg = SimpleNamespace(
+    estimator_inputs=SimpleNamespace(group="A"), reward=TrackingRewardCfg()
+  )
   env = SimpleNamespace(unwrapped=SimpleNamespace(step_dt=0.02), close=lambda: None)
   monkeypatch.setattr(module, "load_hashed_checkpoint", load)
   monkeypatch.setattr(module, "evaluation_config", lambda saved: cfg)
-  monkeypatch.setattr(module, "evaluation_env_config", lambda *args: None)
+  monkeypatch.setattr(module, "evaluation_env_config", lambda *args: gencoord_env_cfg())
   monkeypatch.setattr(module, "create_env", lambda *args: env)
   monkeypatch.setattr(module, "load_evaluation_models", lambda *args: (None, actor))
   monkeypatch.setattr(

@@ -20,8 +20,10 @@ from supermimic.eit_methods import METHODS, POLICY_VERSIONS
 from supermimic.estimator import FilterConfig
 from supermimic.estimator_inputs import EITInputConfig
 from supermimic.learners.belief_policy_learner import BeliefPolicyLearnerCfg
+from supermimic.measurement_frequency import noise_range
 from supermimic.models import ProcessNoiseConfig
 from supermimic.motion_command import MotionCommandCfg
+from supermimic.reward_config import REWARD_WEIGHTS, TrackingRewardCfg
 from supermimic.runners.eit_training import (
   EITTraining,
   EITTrainingCfg,
@@ -39,7 +41,10 @@ from supermimic.scripts.train_utils import (
   create_env,
   model_fit_configs,
 )
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 
 
 def _preparation_fingerprint(bundle: dict) -> str:
@@ -92,6 +97,11 @@ def main():
     allow_abbrev=False,
     formatter_class=argparse.ArgumentDefaultsHelpFormatter,
   )
+  parser.add_argument("--reward-version", choices=("v1", "v2"))
+  for name in REWARD_WEIGHTS:
+    parser.add_argument(
+      "--reward-" + name.replace("_", "-"), type=float, dest="reward_" + name
+    )
   parser.add_argument("--motion-file", required=True)
   parser.add_argument("--env.sim.mujoco.iterations", dest="iterations", type=int)
   parser.add_argument("--env.sim.mujoco.ls-iterations", dest="ls_iterations", type=int)
@@ -124,12 +134,19 @@ def main():
   parser.add_argument("--heading-dropout-probability", type=float)
   parser.add_argument("--heading-min-hz", type=float)
   parser.add_argument("--heading-max-hz", type=float)
-  parser.add_argument("--xy-std", type=float)
-  parser.add_argument("--heading-std", type=float)
+  parser.add_argument("--xy-std", type=float, nargs="+")
+  parser.add_argument("--heading-std", type=float, nargs="+")
   parser.add_argument("--residual-actor", action="store_true")
   parser.add_argument("--stepwise-motion-encoder", action="store_true")
-  for name, std in zip(GaussianStatePrior.names, GaussianStatePrior().std, strict=True):
-    parser.add_argument("--prior-" + name.replace("_", "-"), type=float, default=std)
+  for name in GaussianStatePrior.names:
+    parser.add_argument(
+      "--prior-" + name.replace("_", "-"),
+      type=float,
+      nargs="+" if name in ("attitude", "position") else None,
+      help="One shared std or three local axis stds"
+      if name in ("attitude", "position")
+      else "Initial belief standard deviation",
+    )
   parser.add_argument(
     "--device", default="cuda:0" if torch.cuda.is_available() else "cpu"
   )
@@ -290,6 +307,19 @@ def main():
   parser.add_argument("--cov-validation-horizon", type=int, default=16)
   parser.add_argument("--run-name", help="Common runner run name")
   args = parser.parse_args()
+  prior_settings = {
+    name: value
+    for name in GaussianStatePrior.names
+    if (value := getattr(args, "prior_" + name)) is not None
+  }
+  for name in ("attitude", "position"):
+    values = prior_settings.get(name)
+    if isinstance(values, list) and len(values) == 1:
+      prior_settings[name] = values[0]
+  try:
+    configured_prior = GaussianStatePrior.from_settings(prior_settings)
+  except ValueError as exc:
+    parser.error(str(exc))
   for name in ("mean_hidden_dims", "cov_hidden_dims", "film_hidden_dims"):
     if any(width < 1 for width in getattr(args, name)):
       parser.error(f"--{name.replace('_', '-')} requires positive hidden widths")
@@ -342,10 +372,24 @@ def main():
   motion = cast(MotionCommandCfg, env_cfg.commands["motion"])
   motion.motion_file = str(Path(args.motion_file).expanduser())
   motion.sampling_mode = "uniform"
+  reward_options = {
+    name: value
+    for name in REWARD_WEIGHTS
+    if (value := getattr(args, "reward_" + name)) is not None
+  }
+  if args.reward_version is not None:
+    reward_options["reward_version"] = args.reward_version
   if args.resume:
     saved = torch.load(args.resume, map_location=args.device, weights_only=True)
     EITTraining._check_checkpoint_version(saved)
     runner_cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
+    for name in prior_settings:
+      if configured_prior.settings[name] != runner_cfg.initial_prior.settings[name]:
+        parser.error(
+          f"--prior-{name.replace('_', '-')} differs from the resume checkpoint"
+        )
+    if any(getattr(runner_cfg.reward, k) != v for k, v in reward_options.items()):
+      parser.error("Explicit reward settings differ from the resume checkpoint")
     assert runner_cfg.estimator_inputs is not None
     if args.group is not None and args.group != runner_cfg.estimator_inputs.group:
       parser.error("--group differs from the resume checkpoint method")
@@ -358,6 +402,9 @@ def main():
       ("heading_max_hz", runner_cfg.heading_rate_hz[1]),
     ):
       requested = getattr(args, name)
+      if requested is not None and name in ("heading_std", "xy_std"):
+        requested = noise_range(requested, name)
+        saved_value = noise_range(saved_value, name)
       if requested is not None and requested != saved_value:
         parser.error(f"--{name.replace('_', '-')} differs from the resume checkpoint")
     loop_cfg = EITTrainingCfg(**saved_loop_config(saved))
@@ -372,6 +419,7 @@ def main():
     mean, cov = model_fit_configs(args)
     runner_cfg = SuperMimicRunnerCfg.for_estimator_inputs(
       args.group,
+      reward=TrackingRewardCfg(**reward_options),
       estimator_inputs=EITInputConfig(
         group=args.group,
         residual_actor=args.residual_actor,
@@ -394,9 +442,7 @@ def main():
       if args.heading_std is None
       else args.heading_std,
       xy_std=defaults.xy_std if args.xy_std is None else args.xy_std,
-      initial_prior=GaussianStatePrior(
-        tuple(getattr(args, "prior_" + name) for name in GaussianStatePrior.names)
-      ),
+      initial_prior=configured_prior,
       dynamics_hidden_dims=tuple(args.mean_hidden_dims),
       actor_hidden_dims=tuple(args.actor_hidden_dims),
       film_hidden_dims=tuple(args.film_hidden_dims),
@@ -456,7 +502,7 @@ def main():
     )[:12]
     initialization = args.output.parent / (
       f"{initialization_version}_{critic_version}_"
-      f"noise{noise_fingerprint}_seed{args.seed}.pt"
+      f"noise{noise_fingerprint}_seed{args.seed}{runner_cfg.initial_prior.initialization_suffix}.pt"
     )
   reference_path = None
   if args.resume_reference:
@@ -479,6 +525,7 @@ def main():
     "external" if runner_cfg.sampling_mode == "return" else runner_cfg.sampling_mode
   )
   configure_estimator_env_cfg(env_cfg, max_episode_steps=loop_cfg.max_episode_steps)
+  configure_tracking_reward(env_cfg, runner_cfg.reward)
   env = create_env(env_cfg, num_envs, args.device)
   try:
     runner = SuperMimicRunner(

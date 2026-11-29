@@ -5,6 +5,7 @@ from collections import defaultdict
 
 import torch
 
+from supermimic.collection_observations import recorded_std
 from supermimic.utils.lie_state import LieState, local_error
 
 
@@ -49,6 +50,8 @@ def posterior_nll(
   measurement = frames["actor_obs"][:, 1:, :64]
   truth = LieState.from_full(frames["state"][:, 1:])
   headings = frames["heading"][:, 1:]
+  if "heading_std" not in frames.keys() and heading_std is not None:
+    heading_std = recorded_std(frames, slice(None), heading_std, action)
   skipped = action.new_zeros((), dtype=torch.long)
   scores = []
   for step in range(measurement.shape[1]):
@@ -62,6 +65,7 @@ def posterior_nll(
     )
     rows = heading_rows.get((chunk, step))
     if rows is not None:
+      std = recorded_std(frames, (rows, step + 1), heading_std, headings)
       if "xy" in frames.keys():
         yaw_valid = frames["heading_valid"][rows, step + 1]
         corrected, _, applied = estimator.correct_planar_kernel(
@@ -70,12 +74,12 @@ def posterior_nll(
           headings[rows, step],
           frames["xy_valid"][rows, step + 1],
           yaw_valid,
-          heading_std,
+          std,
         )
         skipped += (yaw_valid & ~applied).sum()
       else:
         corrected, applied = estimator.correct_heading_kernel(
-          belief.index(rows), headings[:, step].index_select(0, rows), heading_std
+          belief.index(rows), headings[:, step].index_select(0, rows), std
         )
         skipped += (~applied).sum()
       belief = belief.index_copy(rows, corrected)
@@ -151,7 +155,6 @@ def _score_chunks(
     std = estimator.measurement_config.standard_deviations(
       29, device=parameter.device, dtype=parameter.dtype
     )
-    heading_std = parameter.new_tensor(heading_std).reshape(-1)
   if training:
     learner.begin_covariance_update()
   totals = torch.zeros(3, dtype=torch.float64, device=parameter.device)

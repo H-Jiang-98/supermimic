@@ -11,8 +11,10 @@ from mjlab.utils.lab_api.math import matrix_from_quat, quat_apply, quat_mul
 
 from supermimic.estimator_inputs import EpisodeAlignment
 from supermimic.motion_command import MotionCommand
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.tasks.env_cfgs import (
   configure_estimator_env_cfg,
+  configure_tracking_reward,
   gencoord_env_cfg,
   joint_vel,
   maxcoord_env_cfg,
@@ -105,7 +107,7 @@ def test_fixed_references_advance_without_reanchoring_and_rotate_velocities():
   assert command.time_steps.tolist() == [1, 1]
   assert torch.equal(command.reference_alignment.rotation, rotation)
   assert torch.equal(command.reference_alignment.translation, translation)
-  relative_pos, relative_rot = _reanchor_targets(
+  relative_pos, relative_rot, _ = _reanchor_targets(
     command.body_pos_w,
     command.body_quat_w,
     command.robot_anchor_pos_w,
@@ -132,7 +134,19 @@ def test_fixed_references_advance_without_reanchoring_and_rotate_velocities():
 @pytest.mark.parametrize(
   "offset,yaw", [(0.0, 0.0), (1.0, 0.0), (0.0, 0.7), (1.0, -0.6)]
 )
-def test_hybrid_reward_matches_simulation_with_fixed_reference(offset, yaw):
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_hybrid_reward_matches_simulation_with_fixed_reference(offset, yaw, version):
+  reward = TrackingRewardCfg(
+    reward_version=version,
+    motion_global_root_pos=0.2,
+    motion_global_root_ori=0.9,
+    motion_body_pos=1.7,
+    motion_body_ori=0.6,
+    motion_body_lin_vel=2.5,
+    motion_body_ang_vel=0.3,
+    action_rate_l2=-0.07,
+    joint_limit=-1.3,
+  )
   command = _command()
   command._resample_command(torch.tensor([0, 1]))
   target_pos = command.body_pos_w
@@ -152,8 +166,16 @@ def test_hybrid_reward_matches_simulation_with_fixed_reference(offset, yaw):
   command.robot.data.body_link_quat_w = quat_mul(delta, target_quat)
   # Shape error and velocity errors ensure equality is not just the reward ceiling.
   command.robot.data.body_link_pos_w[:, 1, 2] += 0.04
-  command.robot.data.body_link_lin_vel_w = command.body_lin_vel_w + 0.1
-  command.robot.data.body_link_ang_vel_w = command.body_ang_vel_w - 0.2
+  reference_lin, reference_ang = command.body_lin_vel_w, command.body_ang_vel_w
+  if version == "v2":
+    reference_lin, reference_ang = (
+      quat_apply(delta, reference_lin),
+      quat_apply(delta, reference_ang),
+    )
+  command.robot.data.body_link_lin_vel_w = reference_lin.clone()
+  command.robot.data.body_link_ang_vel_w = reference_ang.clone()
+  command.robot.data.body_link_lin_vel_w[:, 1, 0] += 1.0
+  command.robot.data.body_link_ang_vel_w[:, 1, 1] -= 2.0
   command.robot.data.joint_pos = torch.full((2, 29), 0.2)
   command.robot.data.joint_pos[:, 0] = 10.2  # Exercise the joint-limit penalty.
   action = torch.full((2, 29), 0.2)
@@ -164,11 +186,21 @@ def test_hybrid_reward_matches_simulation_with_fixed_reference(offset, yaw):
     scene={"robot": command.robot},
   )
   cfg = configure_estimator_env_cfg(gencoord_env_cfg())
+  configure_tracking_reward(cfg, reward)
   if offset:
     assert not torch.allclose(cached_pos[:, 0], command.robot_anchor_pos_w)
   terms = {
     name: term.func(reward_env, **term.params) for name, term in cfg.rewards.items()
   }
+  for name, squared_error in (
+    ("motion_body_lin_vel", 1.0),
+    ("motion_body_ang_vel", 4.0),
+  ):
+    term = cfg.rewards[name]
+    expected = torch.exp(torch.tensor(-squared_error / (2 * term.params["std"] ** 2)))
+    torch.testing.assert_close(terms[name], expected.expand(2))
+    root_only = term.func(reward_env, **term.params, body_names=("root",))
+    torch.testing.assert_close(root_only, torch.ones_like(root_only))
   real_reward = 0.02 * sum(
     cfg.rewards[name].weight * value for name, value in terms.items()
   )
@@ -188,6 +220,7 @@ def test_hybrid_reward_matches_simulation_with_fixed_reference(offset, yaw):
     command.body_ang_vel_w,
     command.robot.data.soft_joint_pos_limits[0],
     0.02,
+    reward,
   )
   torch.testing.assert_close(imagined_reward, real_reward, atol=1e-7, rtol=1e-5)
   assert (terms["motion_body_pos"] > 0.9).all()

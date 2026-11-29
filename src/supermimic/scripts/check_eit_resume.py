@@ -34,7 +34,10 @@ from supermimic.runners.eit_training import (
 from supermimic.runners.run_config import load_runner_cfg
 from supermimic.runners.supermimic_runner import SuperMimicRunner
 from supermimic.scripts.train_utils import create_env
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 
 
 def _verify(checkpoint: Path, motion_file: Path, device: str, reference: Path):
@@ -68,6 +71,7 @@ def _verify(checkpoint: Path, motion_file: Path, device: str, reference: Path):
     "external" if cfg.sampling_mode == "return" else cfg.sampling_mode
   )
   configure_estimator_env_cfg(env_cfg, max_episode_steps=loop.max_episode_steps)
+  configure_tracking_reward(env_cfg, cfg.reward)
   env = create_env(env_cfg, saved["num_envs"], device)
   try:
     runner = SuperMimicRunner(env, cfg, "SuperMimic-GenCoord-G1", device=device)

@@ -23,7 +23,10 @@ from supermimic.scripts.train_utils import (
   create_env,
   model_fit_configs,
 )
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 
 
 def main():
@@ -90,6 +93,7 @@ def main():
   motion.sampling_mode = (
     "external" if runner_cfg.sampling_mode == "return" else runner_cfg.sampling_mode
   )
+  configure_tracking_reward(env_cfg, runner_cfg.reward)
   env = create_env(env_cfg, num_envs, args.device)
   try:
     runner = SuperMimicRunner(

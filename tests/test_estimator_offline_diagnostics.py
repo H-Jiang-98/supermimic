@@ -165,6 +165,8 @@ def test_real_record_checkpoint_identity_and_optional_imagined_rollout(tmp_path)
     steps=3,
     num_envs=1,
     seed=65,
+    external_measurement_hz=50,
+    study={"xy_std": [0.01, 0.09], "heading_std": [0.02, 0.20]},
     posterior_bin_steps=2,
     record_path=recording,
   )
@@ -206,6 +208,9 @@ def test_real_record_checkpoint_identity_and_optional_imagined_rollout(tmp_path)
     ):
       assert replayed[key] == pytest.approx(live[key], rel=2e-4, abs=2e-6)
   record = torch.load(recording, weights_only=True)
+  for name, (lo, hi) in (("heading_std", (0.02, 0.20)), ("xy_std", (0.01, 0.09))):
+    values = record["episodes"][0][name]
+    assert values.unique().numel() == 3 and values.min() >= lo and values.max() <= hi
   record["checkpoint_sha256"] = "different"
   torch.save(record, recording)
   with pytest.raises(ValueError, match="from this checkpoint"):

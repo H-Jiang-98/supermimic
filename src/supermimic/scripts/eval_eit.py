@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import tomllib
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
@@ -30,9 +31,14 @@ from mjlab.utils.lab_api.math import quat_from_matrix
 
 import supermimic.tasks  # noqa: F401
 from supermimic.evaluation_diagnostics import EpisodeRecorder, PosteriorBins
-from supermimic.measurement_frequency import measurement_hz, study_frequencies
+from supermimic.measurement_frequency import (
+  measurement_hz,
+  noise_range,
+  single_study_frequency,
+)
 from supermimic.motion_command import MotionCommand, MotionCommandCfg
 from supermimic.motion_loader import MotionLoader, motion_content_digest
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.eit_inference import (
   EITPolicyAdapter,
   evaluation_config,
@@ -41,7 +47,10 @@ from supermimic.runners.eit_inference import (
 )
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.scripts.train_utils import create_env
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 from supermimic.utils.lie_state import LieState, local_error
 from supermimic.utils.tracking_reward import _reanchor_targets
 
@@ -212,7 +221,7 @@ def run_evaluation(
     ref.robot_joint_vel = command.robot_joint_vel
     # Re-anchor the old scoring reference at the CURRENT physical root, matching
     # EIT body rewards. Neither pre-step relative caches nor next-frame goals fit.
-    ref.body_pos_relative_w, rotation = _reanchor_targets(
+    ref.body_pos_relative_w, rotation, _ = _reanchor_targets(
       ref.body_pos_w,
       ref.body_quat_w,
       command.robot_anchor_pos_w,
@@ -328,10 +337,12 @@ def evaluate(
   num_envs=2,
   steps=None,
   protocol="full_clip",
+  standard_reward=False,
   seed=2026,
   posterior_bin_steps=None,
   posterior_diagnostics=True,
   external_measurement_hz=None,
+  study=None,
   record_path: Path | str | None = None,
   truth_actor=False,
   reference_controller=False,
@@ -352,7 +363,12 @@ def evaluate(
     outputs=(record_path, export_onnx),
   )
   saved, checkpoint_sha = load_hashed_checkpoint(checkpoint, device)
-  cfg = evaluation_config(saved)
+  cfg = evaluation_config(saved, study)
+  train_reward = cfg.reward
+  if standard_reward:
+    cfg.reward = TrackingRewardCfg()
+  if external_measurement_hz is None:
+    external_measurement_hz = single_study_frequency(study or {})
   if external_measurement_hz is not None:
     hz = measurement_hz(external_measurement_hz)
     cfg.heading_rate_hz = (hz, hz)
@@ -362,6 +378,7 @@ def evaluate(
   motion_sha = file_sha256(Path(motion_file))
   torch.manual_seed(seed)
   env_cfg = evaluation_env_config(motion_file, seed, protocol)
+  configure_tracking_reward(env_cfg, cfg.reward)
   # A local stance avoids leaking global compiler configuration to callers.
   with torch.compiler.set_stance("force_eager"):
     env = create_env(env_cfg, num_envs, device)
@@ -425,6 +442,15 @@ def evaluate(
         if steps is not None
         else TIME_LIMIT_PROTOCOLS[protocol],
         time_limit_protocol=TIME_LIMIT_PROTOCOLS[protocol],
+        train_reward=asdict(train_reward),
+        eval_reward=asdict(cfg.reward),
+        initial_prior=asdict(cfg.initial_prior),
+        heading_std=noise_range(cfg.heading_std, "heading_std"),
+        **(
+          {"xy_std": noise_range(cfg.xy_std, "xy_std")}
+          if estimator_inputs.policy_version == "v9"
+          else {}
+        ),
         external_measurement_range_hz=list(cfg.heading_rate_hz),
         external_measurement_dropout_probability=cfg.heading_dropout_probability,
         control_period_s=env.unwrapped.step_dt,
@@ -455,8 +481,9 @@ def evaluate(
         path = Path(record_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = dict(
-          version="eit_diagnostic_episodes_v2",
-          external_std=cfg.external_std,
+          version="eit_diagnostic_episodes_v3",
+          heading_std=result["heading_std"],
+          **({"xy_std": result["xy_std"]} if "xy_std" in result else {}),
           source="mujoco_evaluation",
           split="diagnostic",
           checkpoint_sha256=checkpoint_sha,
@@ -464,6 +491,7 @@ def evaluate(
           actor_state_source=result["actor_state_source"],
           actor_backend=result["actor_backend"],
           control_dt=env.unwrapped.step_dt,
+          eval_reward=asdict(cfg.reward),
           max_step_reward=env.unwrapped.step_dt
           * sum(term.weight for term in env_cfg.rewards.values() if term.weight > 0),
           sim_context={k: v.cpu() for k, v in wm.sim_context.state_dict().items()},
@@ -490,11 +518,18 @@ def evaluate(
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument(
-    "--config", type=Path, help="TOML with a single study.external_measurement_hz rate"
+    "--config",
+    type=Path,
+    help="Evaluation TOML with [study] noise settings and an optional fixed rate",
   )
   parser.add_argument("--checkpoint", type=Path, required=True)
   parser.add_argument("--motion-file", type=Path, required=True)
   parser.add_argument("--device", default="cpu")
+  parser.add_argument(
+    "--standard-reward",
+    action="store_true",
+    help="Score using the fixed v2 benchmark weights",
+  )
   parser.add_argument("--protocol", choices=TIME_LIMIT_PROTOCOLS, default="full_clip")
   parser.add_argument("--num-envs", type=int, default=2)
   parser.add_argument(
@@ -535,18 +570,10 @@ def main():
     inputs=(args.checkpoint, args.motion_file, args.onnx_actor, args.config),
     outputs=(args.record, args.export_onnx, args.output),
   )
-  hz = None
+  settings = {}
   if args.config:
     with args.config.open("rb") as stream:
-      settings = tomllib.load(stream).get("study", {})
-    if "external_measurement_hz" not in settings:
-      parser.error("--config requires study.external_measurement_hz")
-    rates = study_frequencies(settings["external_measurement_hz"])
-    if len(rates) != 1:
-      parser.error(
-        "Single-checkpoint evaluation requires a single measurement frequency"
-      )
-    hz = rates[0]
+      settings = tomllib.load(stream)["study"]
   result = evaluate(
     args.checkpoint,
     args.motion_file,
@@ -554,8 +581,9 @@ def main():
     num_envs=args.num_envs,
     steps=args.steps,
     protocol=args.protocol,
+    standard_reward=args.standard_reward,
     seed=args.seed,
-    external_measurement_hz=hz,
+    study=settings,
     posterior_bin_steps=args.posterior_bin_steps,
     posterior_diagnostics=not args.no_posterior_diagnostics,
     record_path=args.record,

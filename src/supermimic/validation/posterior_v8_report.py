@@ -28,7 +28,7 @@ from supermimic.validation.nominal_report import (
   load_manifest,
   write_csv,
 )
-from supermimic.validation.posterior_v8 import read_states
+from supermimic.validation.posterior_v8 import HEADING_WIDTH, PLANAR_WIDTH, read_states
 
 COMP = (*COMPONENTS, "World x", "World y", "Yaw")
 UNIT = ("cm", "deg", "deg", "m/s", "m/s", "m/s", "cm", "cm", "deg")
@@ -163,6 +163,10 @@ def score(data, dt, hz, heading_std):
   ):
     raise ValueError("Invalid heading packet masks")
   pre, pre_std, z = data[:-1, 78:81].T
+  planar = data.shape[1] >= PLANAR_WIDTH
+  legacy_width = PLANAR_WIDTH if planar else HEADING_WIDTH
+  if data.shape[1] > legacy_width:
+    heading_std = data[:-1, legacy_width][fused]
   nis = wrap(z[fused] - pre[fused]) ** 2 / (pre_std[fused] ** 2 + heading_std**2)
   if not np.isfinite(nis).all():
     raise ValueError("Invalid heading innovation")
@@ -172,7 +176,7 @@ def score(data, dt, hz, heading_std):
       ("scheduled", "usable", "fused"), (scheduled, usable, fused), strict=True
     )
   }
-  if data.shape[1] == 84:
+  if planar:
     xy_used = data[:-1, 81].astype(bool)
     if np.any(xy_used & ~scheduled):
       raise ValueError("Unexpected XY correction on an unscheduled frame")

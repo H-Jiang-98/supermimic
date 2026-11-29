@@ -39,7 +39,7 @@ def test_packet_correction_updates_only_receiving_live_rows():
   packets.valid[0] = torch.tensor([True, False])
   applied = torch.zeros(3, dtype=torch.bool)
   with patch.object(
-    estimator, "correct_heading", wraps=estimator.correct_heading
+    estimator, "correct_heading_kernel", wraps=estimator.correct_heading_kernel
   ) as correct:
     result, bad = packets.correct(
       estimator,
@@ -49,13 +49,47 @@ def test_packet_correction_updates_only_receiving_live_rows():
       torch.tensor([True, True, False]),
       0,
       torch.tensor([0, 1, 0]),
-      0.05,
       applied,
     )
   correct.assert_called_once()
   assert applied.tolist() == [True, False, False] and not bad.any()
   torch.testing.assert_close(result.covariance_sqrt[1:], prior.covariance_sqrt[1:])
   assert not torch.equal(result.covariance_sqrt[0], prior.covariance_sqrt[0])
+
+
+@pytest.mark.parametrize("xy_std", [None, [0.01, 0.09]])
+def test_scheduled_batches_preserve_failed_rows_and_skip_empty_frames(xy_std):
+  estimator, prior, _, _ = _fixture(batch=4, dtype=torch.float64)
+  tape = HeadingObservations([("a", 1), ("b", 2)], 2, 5, 0.02, "cpu", xy_std=xy_std)
+  tape.valid[:] = torch.tensor([[False, False], [False, True]])
+  noise_ids = torch.tensor([1, 0, 1, 1])
+  empty, rows = tape.scheduled_rows(noise_ids)
+  assert not empty.numel() and rows.tolist() == [0, 2, 3]
+  lower = prior.covariance_sqrt.clone()
+  lower[2].fill_(float("nan"))
+  prior = replace(prior, covariance_sqrt=lower)
+  bad = torch.tensor([False, False, True, False])
+  active = torch.tensor([True, True, True, False])
+  applied = torch.zeros_like(bad)
+  result, _ = tape.correct(
+    estimator, prior, bad, prior.mean, active, 0, noise_ids, scheduled_rows=empty
+  )
+  assert result is prior
+  result, bad = tape.correct(
+    estimator,
+    prior,
+    bad,
+    prior.mean,
+    active,
+    1,
+    noise_ids,
+    applied,
+    scheduled_rows=rows,
+  )
+  assert applied.tolist() == [True, False, False, False]
+  assert bad.tolist() == [False, False, True, False]
+  torch.testing.assert_close(result.mean.to_full()[1:], prior.mean.to_full()[1:])
+  torch.testing.assert_close(result.covariance_sqrt[1:], lower[1:], equal_nan=True)
 
 
 def test_planar_pilot_availability_before_fusion_and_with_undefined_yaw():
@@ -69,7 +103,7 @@ def test_planar_pilot_availability_before_fusion_and_with_undefined_yaw():
   truth_rotation[1] = rotation[0]
   truth = replace(belief.mean, rotation=truth_rotation)
   live = torch.tensor([True, True, True, False])
-  available = packets.planar_availability(truth, mean, live, 0, noise_ids, 0.05)
+  available = packets.planar_availability(truth, mean, live, 0, noise_ids)
   assert available.tolist() == [
     [True, False],
     [True, False],
@@ -86,7 +120,6 @@ def test_planar_pilot_availability_before_fusion_and_with_undefined_yaw():
     live,
     0,
     noise_ids,
-    0.05,
     yaw,
     xy,
   )
@@ -275,7 +308,13 @@ def test_cli_default_and_opt_in_noise_scans(
     + ("external_measurement_hz = [7.5, 1]" if condition else "")
   )
   monkeypatch.setattr(
-    cli, "load_checkpoints", lambda *a: ({}, {}, {"heading_std": 0.05})
+    cli,
+    "load_checkpoints",
+    lambda paths, device, study: (
+      {},
+      {},
+      {"heading_std": cli.study_noise(study)["heading_std"]},
+    ),
   )
   manifests = []
   monkeypatch.setattr(
@@ -291,7 +330,7 @@ def test_cli_default_and_opt_in_noise_scans(
     [1, 7.5] if condition else list(FREQUENCIES)
   )
   assert all(
-    (m["kappa_b"], m["kappa_o"], m["heading_std"]) == (prior, sensor, 0.05)
+    (m["kappa_b"], m["kappa_o"], m["heading_std"]) == (prior, sensor, [0.08])
     for m in manifests
   )
   assert {p.name for p in (tmp_path / "full").iterdir()} == {condition or "nominal"}

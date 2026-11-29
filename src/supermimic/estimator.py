@@ -108,6 +108,25 @@ def _propagate_sqrt(jacobian, lower, process_factor):
   return covariance_root(torch.cat((jacobian @ lower, process_factor), -1))
 
 
+def packet_std(value, reference, name, *, check_values=True):
+  """Match packet layout and validate values supplied by external callers."""
+  message = f"Invalid {name} packet standard deviation"
+  if not isinstance(value, torch.Tensor):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+      raise ValueError(message)
+    return reference.new_full((), value).expand_as(reference)
+  if (
+    value.shape != reference.shape
+    or value.device != reference.device
+    or value.dtype != reference.dtype
+  ):
+    raise ValueError(message)
+  # PyTorch exposes this device-side assertion through its dynamic exports.
+  if check_values:
+    torch._assert_async((value.isfinite() & (value > 0)).all(), message)  # pyright: ignore[reportPrivateImportUsage]
+  return value
+
+
 def _correction_sqrt(lower, h, std, innovation):
   projected = h @ lower
   noise = std.diag_embed().expand(*projected.shape[:-2], std.shape[-1], std.shape[-1])
@@ -239,15 +258,11 @@ class LieBeliefFilter:
     self,
     belief: BeliefState,
     heading: torch.Tensor,
-    heading_std: float,
+    heading_std: float | torch.Tensor,
     *,
     return_applied=False,
   ):
-    """Fuse one new heading packet per supplied row, in radians.
-
-    The collection provider selects packet-bearing rows before calling this
-    method. Imagined transitions continue to use proprioception alone.
-    """
+    """Validate and fuse one new heading packet per supplied row, in radians."""
     self._validate_belief(belief)
     if heading.shape != belief.mean.position.shape[:-1]:
       raise ValueError("Heading must have shape (*belief_batch,)")
@@ -256,11 +271,8 @@ class LieBeliefFilter:
       or heading.dtype != belief.covariance_sqrt.dtype
     ):
       raise ValueError("Heading must be finite and match the belief dtype/device")
-    if not math.isfinite(heading_std) or heading_std <= 0:
-      raise ValueError("Heading standard deviation must be finite and positive")
-    result, applied = self.correct_heading_kernel(
-      belief, heading, heading.new_tensor([heading_std])
-    )
+    std = packet_std(heading_std, heading, "heading")
+    result, applied = self.correct_heading_kernel(belief, heading, std.unsqueeze(-1))
     self._validate_belief(result)
     return (result, applied) if return_applied else result
 

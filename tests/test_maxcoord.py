@@ -341,7 +341,7 @@ class TestReanchorTargets:
     target_quat = torch.randn(4, B, 4)
     target_quat = target_quat / target_quat.norm(dim=-1, keepdim=True)
 
-    tgt_pos, tgt_mat = _reanchor_targets(
+    tgt_pos, tgt_mat, _ = _reanchor_targets(
       target_pos, target_quat, target_pos[:, 0], target_quat[:, 0]
     )
 

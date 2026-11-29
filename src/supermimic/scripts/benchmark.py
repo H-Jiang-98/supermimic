@@ -17,6 +17,7 @@ import supermimic.tasks  # noqa: F401
 from supermimic.representations import extract_actor_goal
 from supermimic.runners.run_config import check_representation_matches, load_runner_cfg
 from supermimic.runners.supermimic_runner import build_actor, build_world_model
+from supermimic.tasks.env_cfgs import configure_tracking_reward
 from supermimic.tasks.task_spec import build_actor_obs_td
 from supermimic.utils.wandb_artifacts import (
   download_artifact_cached,
@@ -76,6 +77,7 @@ def benchmark(cfg: BenchmarkConfig) -> None:
     wm = None  # set by stage 1; None means it failed before building.
     try:
       env_cfg = load_env_cfg(cfg.task_id, play=True)
+      configure_tracking_reward(env_cfg, runner_cfg.reward)
       env_cfg.scene.num_envs = n_envs
 
       if motion_file_path:

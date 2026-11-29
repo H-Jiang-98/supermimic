@@ -407,11 +407,23 @@ def test_json_roundtrip_preserves_complete_input_configuration():
   cfg = _config("mean")
   cfg.process_noise = ProcessNoiseConfig(hidden_dims=(8,))
   raw = json.loads(json.dumps(asdict(cfg)))
+  raw["reward"]["motion_body_lin_vel"] = 3.5
+  cfg.reward = replace(cfg.reward, motion_body_lin_vel=3.5)
   restored = load_runner_cfg({"runner_cfg": raw})
   restored.validate_estimator_inputs()
   assert restored == cfg
   assert restored.estimator_inputs.critic_uses_belief
   assert not restored.estimator_inputs.uses_uncertainty
+
+
+def test_missing_reward_config_is_legacy_but_partial_snapshots_are_invalid():
+  raw = json.loads(json.dumps(asdict(_config())))
+  old = dict(raw)
+  del old["reward"]
+  assert load_runner_cfg({"runner_cfg": old}).reward.reward_version == "v1"
+  del raw["reward"]["motion_body_lin_vel"]
+  with pytest.raises(ValueError, match="tracking reward"):
+    load_runner_cfg({"runner_cfg": raw})
 
 
 @pytest.mark.parametrize("key", ["version", "covariance_encoding", "measurement_noise"])

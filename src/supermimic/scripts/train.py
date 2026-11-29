@@ -19,11 +19,13 @@ import supermimic.tasks  # noqa: F401
 from supermimic.motion_command import MotionCommandCfg
 from supermimic.runners.supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg
 from supermimic.scripts.config_utils import config_args as _config_args
+from supermimic.scripts.config_utils import reward_cli_args
 from supermimic.scripts.train_utils import (
   create_env,
   download_registry_motions,
   setup_device,
 )
+from supermimic.tasks.env_cfgs import configure_tracking_reward
 
 
 @dataclass
@@ -79,7 +81,7 @@ def parse_train_args(argv: list[str] | None = None) -> tuple[str, TrainConfig]:
       config_parser.error(f"Cannot load training config {config_path}: {error}")
     defaults = tyro.cli(
       TrainConfig,
-      args=file_args,
+      args=reward_cli_args(file_args),
       default=defaults,
       prog=f"train.py --config {config_path}",
       config=mjlab.TYRO_FLAGS,
@@ -87,10 +89,11 @@ def parse_train_args(argv: list[str] | None = None) -> tuple[str, TrainConfig]:
 
   args = tyro.cli(
     TrainConfig,
-    args=remaining_args,
+    args=reward_cli_args(remaining_args),
     default=defaults,
     config=mjlab.TYRO_FLAGS,
   )
+  configure_tracking_reward(args.env, args.runner.reward)
   return chosen_task, args
 
 

@@ -11,6 +11,7 @@ import torch
 from supermimic.critic_inputs import CRITIC_INPUT_VERSION, CriticInputConfig
 from supermimic.estimator import FilterConfig
 from supermimic.estimator_inputs import EITInputConfig, GaussianMeasurementConfig
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.eit_snapshots import checkpoint_snapshot_interval
 from supermimic.runners.supermimic_runner import SuperMimicRunnerCfg
 
@@ -150,6 +151,10 @@ def load_runner_cfg(run_config: dict[str, Any]) -> SuperMimicRunnerCfg:
   if not raw:
     raise ValueError("run has no serialized runner_cfg; cannot rebuild its config")
   raw = dict(raw)
+  if "reward" not in raw:
+    terms = run_config.get("env_cfg", {}).get("rewards")
+    raw["reward"] = dataclasses.asdict(TrackingRewardCfg.legacy(terms))
+  raw.setdefault("heading_rate_sampling", "uniform")
   inputs = raw.get("estimator_inputs")
   if (
     inputs is None or isinstance(inputs, dict) and inputs.get("policy_version") == "v8"
@@ -158,6 +163,8 @@ def load_runner_cfg(run_config: dict[str, Any]) -> SuperMimicRunnerCfg:
     raw.setdefault("xy_std", 0.05)
   defaulted = None if raw.get("estimator_inputs") is not None else []
   cfg = _rebuild(SuperMimicRunnerCfg, raw, defaulted, "")
+  if inputs is not None:
+    cfg.validate_estimator_inputs()
   if defaulted:
     print(f"[WARN] run cfg missing fields, using current defaults: {defaulted}")
   return cfg
@@ -201,6 +208,8 @@ def _rebuild(
 
 
 def _coerce(hint: Any, value: Any, defaulted: list[str] | None, prefix: str) -> Any:
+  if hint is TrackingRewardCfg:
+    return TrackingRewardCfg.from_dict(value)
   origin = get_origin(hint)
   if origin is tuple and isinstance(value, list):
     # Flat tuple fields only: a tuple nested inside another hint stays a list.

@@ -6,11 +6,12 @@ import hashlib
 import tempfile
 import tomllib
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.validation.config import digest, file_digest
 
 # Mode order also groups the shared GT actor and the shared Mean estimator
@@ -76,6 +77,7 @@ def manifest_for(clips, seeds, checkpoints, routes):
     motions.append(dict(name=p.name, sha256=file_digest(p), steps=frames - 1))
   manifest = dict(
     protocol=PROTOCOL,
+    eval_reward=asdict(TrackingRewardCfg()),
     checkpoints=checkpoints,
     motions=motions,
     seeds=seeds,
@@ -130,7 +132,7 @@ def atomic_npz(path, **arrays):
       tmp.unlink(missing_ok=True)
 
 
-def save_episode(path, identity, status, planned, frames, failure_terms):
+def save_episode(path, identity, status, planned, frames, failure_terms, **packet_stds):
   atomic_npz(
     path,
     identity=identity,
@@ -138,10 +140,11 @@ def save_episode(path, identity, status, planned, frames, failure_terms):
     planned=planned,
     frames=frames,
     failure_terms=np.asarray(failure_terms, dtype=str),
+    **packet_stds,
   )
 
 
-def read_episode(path, identity, planned):
+def read_episode(path, identity, planned, *, packet_std_fields=()):
   """Return None for an incomplete/corrupt artifact so run can retry it."""
   try:
     with np.load(path, allow_pickle=False) as data:
@@ -156,6 +159,10 @@ def read_episode(path, identity, planned):
         frames
       ).all():
         return None
+      for name in packet_std_fields:
+        std = data[name]
+        if std.shape != (len(frames),) or not (np.isfinite(std) & (std > 0)).all():
+          return None
       return status, frames, data["failure_terms"].tolist()
   except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
     return None

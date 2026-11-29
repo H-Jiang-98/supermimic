@@ -23,7 +23,12 @@ from supermimic.validation.nominal import (
 def episode_ready(output, manifest, scenario, planned, record, audit):
   from supermimic.validation.nominal_posterior import MODE, load_posterior
 
-  track = read_episode(scenario.path(output), manifest["identity"], planned)
+  track = read_episode(
+    scenario.path(output),
+    manifest["identity"],
+    planned,
+    packet_std_fields=manifest.get("packet_std_fields", ()),
+  )
   if track is None:
     return False
   if audit:
@@ -116,11 +121,17 @@ def run(args, paths, manifest, saved, device, capacity, output):
 
   audit_digests = {}
 
-  def persist(scenario, status, planned, frames, terms):
+  def persist(scenario, status, planned, frames, terms, **packet_stds):
     if args.audit_controls:
       audit_digests[scenario] = tracking_digest(frames)
     save_episode(
-      scenario.path(output), manifest["identity"], status, planned, frames, terms
+      scenario.path(output),
+      manifest["identity"],
+      status,
+      planned,
+      frames,
+      terms,
+      **packet_stds,
     )
 
   def persist_posterior(scenario, status, frames, dt, fields):

@@ -29,6 +29,7 @@ from supermimic.runners.eit_inference import (
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.scripts.eval_eit import _validate_output_paths, evaluation_env_config
 from supermimic.scripts.train_utils import create_env
+from supermimic.tasks.env_cfgs import configure_tracking_reward
 
 
 class PhaseTimer:
@@ -184,7 +185,9 @@ def benchmark(
   assert cfg.estimator_inputs is not None
   torch.manual_seed(seed)
   with torch.compiler.set_stance("force_eager"):
-    env = create_env(evaluation_env_config(motion_file, seed), 1, device)
+    env_cfg = evaluation_env_config(motion_file, seed)
+    configure_tracking_reward(env_cfg, cfg.reward)
+    env = create_env(env_cfg, 1, device)
     try:
       wm, actor = load_evaluation_models(env, cfg, saved, device)
       # Optimizer tensors and serialized weight copies are not part of the

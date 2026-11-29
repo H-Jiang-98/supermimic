@@ -17,7 +17,10 @@ from tests.test_estimator_belief_filter import on_device
 
 def test_uncertainty_scaling_preserves_paired_draws():
   estimator, belief, *_ = on_device(2, "cpu")
-  cfg, prior = StudyConfig(), GaussianStatePrior()
+  cfg = StudyConfig()
+  prior = GaussianStatePrior.from_settings(
+    dict(attitude=[0.01, 0.02, 0.03], position=[0.04, 0.05, 0.06])
+  )
   measurement = estimator.measurement_config
   truth = belief.mean.to(torch.float64)
   original = paired_prior(cfg, "clip", [7, 8], truth, prior)

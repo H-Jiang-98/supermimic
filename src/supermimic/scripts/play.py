@@ -35,7 +35,10 @@ from supermimic.scripts.viewers import (
   SuperMimicViserViewer,  # 提供网页显示
   create_wm_vis_model,  # 创建用于显示世界模型预测的模型副本
 )
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 from supermimic.utils.wandb_artifacts import (
   download_artifact_cached,
   download_model_dir,
@@ -166,6 +169,7 @@ def play(task_id: str, cfg: PlayConfig) -> None:
   check_representation_matches(
     task_id, runner_cfg.representation
   )  # 检查任务与模型是否匹配
+  configure_tracking_reward(env_cfg, runner_cfg.reward)
   configure_play_simulation(env_cfg.sim, cfg.sim, run_config)
 
   command_term = env_cfg.commands["motion"]

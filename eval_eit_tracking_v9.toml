@@ -5,6 +5,8 @@ mean = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws/eit_v9_Lafan_h32_beli
 belief = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws/eit_v9_Lafan_h32_belief_long_episode_2048envs_stride1/seed2027/belief-residual-lambda-0/training.pt"
 
 [study]
+heading_std = [0.08] # 弧度
+xy_std = [0.05] # 米，每轴
 external_measurement_hz = [0, 0.5, 2, 5] # 逐档评估；也可写单个频率，如 2.5。
 motion_files = [
   "data/motions/dance1_subject1.npz",

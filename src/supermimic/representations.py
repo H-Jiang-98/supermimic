@@ -37,6 +37,7 @@ if TYPE_CHECKING:
   from supermimic.sim_context import SimContext
   from supermimic.utils.forward_kinematics import ForwardKinematics
 
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.utils.analytic_ik import AnalyticIK
 from supermimic.utils.gencoord_helpers import (
   compute_gencoord_state,
@@ -261,6 +262,7 @@ class StateRepresentation(nn.Module, ABC):
     LOSS_WEIGHT_CONFIG: dict[str, str]
   """
 
+  reward_cfg = TrackingRewardCfg()
   full_state_dim: int
   rep_state_dim: int
   prediction_dim: int
@@ -504,6 +506,7 @@ class StateRepresentation(nn.Module, ABC):
       target_body_ang_vel_w,
       self._soft_joint_pos_limits,
       self.dt,
+      self.reward_cfg,
     )
 
   @abstractmethod

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from supermimic.measurement_frequency import study_frequencies
+from supermimic.measurement_frequency import study_frequencies, study_noise
 from supermimic.runners.eit_inference import evaluation_config, load_hashed_checkpoint
 from supermimic.scripts.eval_eit_nominal import run
 from supermimic.validation.config import atomic_json, digest
@@ -21,7 +21,8 @@ FREQUENCIES = (0, 0.5, 2, 5)
 PILOT = ("walk1_subject1.npz", "fallAndGetUp1_subject1.npz")
 
 
-def load_checkpoints(paths, device):
+def load_checkpoints(paths, device, study):
+  sensing = study_noise(study)
   saved, fingerprints = {}, {}
   shared = None
   core_budget = None
@@ -44,30 +45,32 @@ def load_checkpoints(paths, device):
       state["collected_steps"],
       cfg.initial_prior,
       inp.measurement_noise,
-      cfg.heading_std,
       cfg.history_length,
-      cfg.xy_std if inp.policy_version == "v9" else None,
+      inp.policy_version,
     )
     if shared is not None and (identity[:1] + identity[2:] != shared[:1] + shared[2:]):
       raise ValueError("Checkpoints differ in training seed, budget, prior or sensing")
     shared = identity
     saved[key] = state
     fingerprints[key] = dict(
-      sha256=sha, training_seed=identity[0], collected_steps=identity[1]
+      sha256=sha,
+      training_seed=identity[0],
+      collected_steps=identity[1],
+      train_reward=asdict(cfg.reward),
     )
   if shared is None:
     raise ValueError("Expected GT, Mean and Belief checkpoints")
-  _, _, prior, measurement, heading_std, _, xy_std = shared
+  _, _, prior, measurement, _, version = shared
   gt = saved["gt"]["runner_config"]["estimator_inputs"]
   noise = dict(
     initial_prior=asdict(prior),
     measurement_noise=asdict(measurement),
-    heading_std=heading_std,
+    heading_std=sensing["heading_std"],
     gt_pose_std=gt["gt_pose_std"],
     gt_velocity_std=gt["gt_velocity_std"],
   )
-  if xy_std is not None:
-    noise["xy_std"] = xy_std
+  if version == "v9":
+    noise["xy_std"] = sensing["xy_std"]
   return saved, fingerprints, noise
 
 
@@ -156,7 +159,9 @@ def main():
   if args.heading_hz is not None and args.heading_hz not in rates:
     parser.error(f"--heading-hz must be one of the configured rates {rates}")
   saved, checkpoints, noise = load_checkpoints(
-    paths, "cpu" if args.dry_run else args.device or execution["device"]
+    paths,
+    "cpu" if args.dry_run else args.device or execution["device"],
+    settings["study"],
   )
   if args.pilot:
     clips = [p for p in clips if p.name in PILOT]
@@ -169,6 +174,7 @@ def main():
     protocol="eit_v9_planar_tracking_v1"
     if "xy_std" in noise
     else "eit_v8_heading_tracking_v1",
+    packet_std_fields=[name for name in ("heading_std", "xy_std") if name in noise],
     frequencies=rates,
     pilot=args.pilot,
     kappa_b=kb,
@@ -177,7 +183,7 @@ def main():
   )
   if diagnose:
     base["root_posterior"] = (
-      "rpv9-planar-v1" if "xy_std" in noise else "rpv9-heading-v1"
+      "rpv9-planar-v2" if "xy_std" in noise else "rpv9-heading-v2"
     )
   if args.pilot:
     for motion in base["motions"]:

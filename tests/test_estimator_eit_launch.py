@@ -54,6 +54,85 @@ def test_reuse_initialization(config, tmp_path, absolute):
     plan(config, tmp_path)
 
 
+def test_axis_prior_reaches_worker_and_initialization_identity(
+  config, tmp_path, monkeypatch
+):
+  from unittest.mock import Mock
+
+  from supermimic.scripts import train_eit
+
+  config["training"] = {"policy_version": "v9"}
+
+  def prepare():
+    _, _, (jobs, _) = plan(config, tmp_path)
+    return next(iter(jobs.values()))[0]
+
+  def path(command):
+    return command[command.index("--initialization") + 1]
+
+  default = path(prepare())
+  config["initial_belief"] = {"attitude": [0.03] * 3, "position": 0.03}
+  assert path(prepare()) == default
+  config["initial_belief"] = {
+    "attitude": [0.01, 0.02, 0.03],
+    "position": [0.04, 0.05, 0.06],
+  }
+  cmd = prepare()
+  assert path(cmd) != default
+
+  class Checked(Exception):
+    pass
+
+  def inspect(env, cfg, *args, **kwargs):
+    assert cfg.initial_prior.std == (
+      0.01,
+      0.02,
+      0.03,
+      0.04,
+      0.05,
+      0.06,
+      0.20,
+      0.12,
+      0.006,
+      0.30,
+    )
+    raise Checked
+
+  monkeypatch.setattr(sys, "argv", cmd[2:])
+  monkeypatch.setattr(train_eit, "create_env", Mock())
+  monkeypatch.setattr(train_eit, "SuperMimicRunner", inspect)
+  monkeypatch.setenv("WANDB_MODE", "disabled")
+  with pytest.raises(Checked):
+    train_eit.main()
+
+
+@pytest.mark.parametrize(
+  "invalid",
+  [[0.1], [0.1, 0.2], [1, 2, 3, 4], 0, -1, [1, True, 2], float("inf"), float("nan")],
+)
+def test_invalid_pose_prior_is_rejected_by_launcher(config, tmp_path, invalid):
+  config["initial_belief"] = {"position": invalid}
+  with pytest.raises(ValueError, match="position"):
+    plan(config, tmp_path)
+
+
+def test_reward_table_reaches_worker_and_validates_weights(config, tmp_path):
+  config["reward"] = dict(
+    reward_version="v1", action_rate_l2=0, motion_body_lin_vel=2.5
+  )
+  _, _, (_, train) = plan(config, tmp_path)
+  for commands in train.values():
+    for cmd in commands:
+      assert {
+        "--reward-version=v1",
+        "--reward-action-rate-l2=0",
+        "--reward-motion-body-lin-vel=2.5",
+      } <= set(cmd)
+  config["reward"]["action_rate_l2"] = True
+  with pytest.raises(ValueError, match="finite numbers"):
+    plan(config, tmp_path)
+
+
 def test_env_setup_can_replace_positional_arguments(tmp_path):
   (tmp_path / "env.sh").write_text(
     "set -- major minor\n"

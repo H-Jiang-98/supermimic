@@ -19,6 +19,7 @@ from supermimic.belief_provider import BeliefProvider, PreparedBelief
 from supermimic.collection_observations import CollectionObservations
 from supermimic.estimator import LieBeliefFilter
 from supermimic.estimator_inputs import build_actor_features, v8_tracking_frame
+from supermimic.measurement_frequency import study_noise
 from supermimic.runners.run_config import (
   load_runner_cfg,
   validate_eit_checkpoint_contract,
@@ -43,13 +44,16 @@ def load_hashed_checkpoint(path: Path, device):
     return torch.load(stream, map_location=device, weights_only=True), digest
 
 
-def evaluation_config(saved: dict) -> SuperMimicRunnerCfg:
+def evaluation_config(saved: dict, study=None) -> SuperMimicRunnerCfg:
   """Decode a complete EIT checkpoint without importing training state."""
   validate_eit_checkpoint_contract(saved)
   cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
   if cfg.estimator_inputs is None or cfg.process_noise is None:
     raise ValueError("EIT evaluation requires estimator inputs and process noise")
   cfg.estimator_inputs = replace(cfg.estimator_inputs, mode="eval")
+  noise = study_noise(study or {})
+  cfg.heading_std = tuple(noise["heading_std"])
+  cfg.xy_std = tuple(noise["xy_std"])
   cfg.policy.noise = 0.0
   cfg.wandb_run_path = None
   cfg.cuda_graphs = False
@@ -224,7 +228,7 @@ class EITPolicyAdapter:
         episode_id=self.episode_id,
         time_index=self.time_index,
         reset_truth=truth.index,
-        **self.sensors.filter_inputs(self._packet),
+        collection_packet=self._packet,
       )
       candidate = prepared if isinstance(prepared, PreparedBelief) else None
       belief = (

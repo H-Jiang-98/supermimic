@@ -513,7 +513,6 @@ class EITTraining(BeliefModelTraining):
       actor_version=parameter_digest(self.actor),
       critic_version=parameter_digest(self.policy.critic),
     )
-    state["collection_rng"] = self.runner.collection_observations.state_dict()
     return state
 
   @staticmethod
@@ -524,7 +523,6 @@ class EITTraining(BeliefModelTraining):
 
   def load_state_dict(self, state: dict) -> None:
     self._check_checkpoint_version(state)
-    self.runner.collection_observations.validate_state_dict(state.get("collection_rng"))
     scheduler = deepcopy(self.should_train)
     scheduler.load_state_dict(state.get("scheduler"))
     for name in ("collected_steps", "skipped_update_groups"):
@@ -610,7 +608,6 @@ class EITTraining(BeliefModelTraining):
     self.policy.critic.eval().requires_grad_(True)
 
   def _restart_after_restore(self, state):
-    self.runner.collection_observations.load_state_dict(state["collection_rng"])
     sampler = getattr(self.runner, "_sampler", None)
     if sampler is not None:
       sampler.load_state_dict(state["return_sampler"])
@@ -1252,9 +1249,18 @@ class EITTraining(BeliefModelTraining):
     group = runner.cfg.estimator_inputs.group
     wm = deepcopy(runner._wm)
     wm.load_bundle(bundle["world_model"])
+    if wm.initial_prior != runner.cfg.initial_prior:
+      expected = runner.cfg.initial_prior.settings
+      mismatch = [
+        name
+        for name, value in wm.initial_prior.settings.items()
+        if value != expected[name]
+      ]
+      raise ValueError(
+        f"Initialization differs from configured initial_belief fields: {', '.join(mismatch)}"
+      )
     if (
       wm.filter_config != runner.cfg.filter_config
-      or wm.initial_prior != runner.cfg.initial_prior
       or wm.representation.measurement_config
       != runner.cfg.estimator_inputs.measurement_noise
     ):

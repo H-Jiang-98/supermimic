@@ -10,6 +10,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import Counter, defaultdict
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -21,12 +22,13 @@ from filelock import FileLock
 from supermimic.belief import GaussianStatePrior
 from supermimic.eit_methods import METHODS
 from supermimic.estimator_inputs import GaussianMeasurementConfig
+from supermimic.measurement_frequency import single_study_frequency, study_noise
 from supermimic.motion_loader import MotionLoader, motion_content_digest
 from supermimic.runners.eit_inference import load_hashed_checkpoint
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.runners.run_config import validate_eit_checkpoint_contract
 
-VERSION = "eit_batch_full_clip_v3"
+VERSION = "eit_batch_full_clip_v4"
 TRACKING = ("mpkpe", "r_mpkpe", "joint_vel_error", "ee_pos_error", "ee_ori_error")
 SCORES = ("success_rate", "progress", "return", "length", *TRACKING)
 
@@ -126,7 +128,12 @@ def probe(path, device):
       env.close()
 
 
-def freeze(spec, base):
+def freeze(spec, base, study=None):
+  study = spec.get("study", {}) if study is None else study
+  external: dict = study_noise(study)
+  hz = single_study_frequency(study)
+  if hz is not None:
+    external["external_measurement_hz"] = hz
   design, device = spec["design"], spec["device"]
   if design not in {"seen", "heldout_clip", "heldout_subject"}:
     raise ValueError("Choose seen, heldout_clip or heldout_subject")
@@ -146,7 +153,11 @@ def freeze(spec, base):
     raise ValueError("Specify one run per group and training seed")
   training_seeds = {r["training_seed"] for r in runs}
   splits, subjects, file_hashes, probes = {}, {}, {}, {}
-  prior = cfg_json(GaussianStatePrior(**spec.get("initial_prior", {})))
+  prior = (
+    cfg_json(GaussianStatePrior(**spec["initial_prior"]))
+    if "initial_prior" in spec
+    else None
+  )
   noise = cfg_json(GaussianMeasurementConfig(**spec.get("measurement_noise", {})))
   for split in ("training", "validation", "test"):
     rows = []
@@ -189,6 +200,7 @@ def freeze(spec, base):
           device=device,
           initial_prior=prior,
           measurement_noise=noise,
+          **external,
         )
       rows.append(row)
     keys = [(r["evaluation_motion_digest"], r.get("seed")) for r in rows]
@@ -278,9 +290,12 @@ def admit(state, run, index, training):
     raise ValueError("Snapshot index metadata differs from checkpoint contents")
   return dict(
     **metadata,
+    policy_version=state["runner_config"]["estimator_inputs"]["policy_version"],
     training_motion_digest=state["motion_digest"],
     training_motion_files=state["training_motion_files"],
-    initial_prior=cfg_json(state["runner_config"]["initial_prior"]),
+    initial_prior=cfg_json(
+      GaussianStatePrior(**state["runner_config"]["initial_prior"])
+    ),
     measurement_noise=cfg_json(
       state["runner_config"]["estimator_inputs"]["measurement_noise"]
     ),
@@ -327,6 +342,8 @@ def candidates(manifest):
 
 
 def task_key(candidate, scene):
+  if "initial_prior" in scene and scene["initial_prior"] is None:
+    return digest([VERSION, candidate["sha256"], scene, candidate["initial_prior"]])
   return digest([VERSION, candidate["sha256"], scene])
 
 
@@ -356,6 +373,13 @@ def checked_episodes(result, candidate, scene):
     mode="eval",
     time_limit_protocol=scene["protocol"],
   )
+  if "heading_std" in scene:
+    expected["heading_std"] = scene["heading_std"]
+    if candidate.get("policy_version") == "v9":
+      expected["xy_std"] = scene["xy_std"]
+  if "external_measurement_hz" in scene:
+    expected["external_measurement_range_hz"] = [scene["external_measurement_hz"]] * 2
+    expected["external_measurement_dropout_probability"] = 0.0
   if any(result.get(k) != v for k, v in expected.items()):
     raise ValueError(
       "Evaluation identity, protocol or timing differs from frozen scenario"
@@ -405,10 +429,22 @@ def validate_scene(scene):
 
 def execute(candidate, scene, result_file, key):
   validate_scene(scene)
-  if any(candidate[k] != scene[k] for k in ("initial_prior", "measurement_noise")):
+  if (
+    scene["initial_prior"] is not None
+    and candidate["initial_prior"] != scene["initial_prior"]
+  ) or candidate["measurement_noise"] != scene["measurement_noise"]:
     raise ValueError("Snapshot prior or measurement noise differs from frozen scenario")
   with tempfile.TemporaryDirectory(dir=result_file.parent) as tmp:
     raw = Path(tmp) / "raw.json"
+    config = Path(tmp) / "study.toml"
+    config.write_text(
+      "[study]\n"
+      + "".join(
+        f"{name} = {json.dumps(scene[name])}\n"
+        for name in ("heading_std", "xy_std", "external_measurement_hz")
+        if name in scene
+      )
+    )
     subprocess.run(
       [
         sys.executable,
@@ -418,6 +454,9 @@ def execute(candidate, scene, result_file, key):
         candidate["path"],
         "--motion-file",
         scene["path"],
+        "--config",
+        str(config),
+        "--standard-reward",
         "--protocol",
         "full_clip",
         "--device",
@@ -633,6 +672,9 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   sub = parser.add_subparsers(dest="command", required=True)
   prepare = sub.add_parser("freeze")
+  prepare.add_argument(
+    "--config", type=Path, help="Evaluation TOML with a [study] table"
+  )
   prepare.add_argument("--spec", required=True, type=Path)
   prepare.add_argument("--manifest", required=True, type=Path)
   for action in ("run", "report"):
@@ -642,7 +684,11 @@ def main():
     cmd.add_argument("--split", choices=("validation", "test"), required=True)
   args = parser.parse_args()
   if args.command == "freeze":
-    frozen = freeze(read_json(args.spec), args.spec.resolve().parent)
+    study_settings = None
+    if args.config:
+      with args.config.open("rb") as stream:
+        study_settings = tomllib.load(stream)["study"]
+    frozen = freeze(read_json(args.spec), args.spec.resolve().parent, study_settings)
     args.manifest.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(args.manifest) + ".lock"):
       if args.manifest.exists() and read_json(args.manifest) != frozen:

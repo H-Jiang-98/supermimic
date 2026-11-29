@@ -46,12 +46,15 @@ from supermimic.learners.two_stage_wm import (
   TwoStageWorldModelLearner,
 )
 from supermimic.learners.wm_learner import WorldModelLearner, WorldModelLearnerCfg
+from supermimic.measurement_frequency import noise_range, training_frequency_range
 from supermimic.models import Dynamics, MultiEncoderAE, ProcessNoiseConfig, build_mlp
 from supermimic.replay_buffer import FieldSpec, RecordedEpisodeHeads, ReplayBuffer
 from supermimic.representations import StateRepresentation, create_representation
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.exporter import export_actor_as_onnx
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
 from supermimic.sim_context import SimContext
+from supermimic.tasks.env_cfgs import validate_tracking_reward
 from supermimic.tasks.task_spec import (
   TasksCfg,
   build_actor_obs_td,
@@ -97,6 +100,7 @@ def _versioned_joint_positions(value):
 class BaseRunnerCfg:
   """Shared configuration fields for all runners."""
 
+  reward: TrackingRewardCfg = field(default_factory=TrackingRewardCfg)
   wandb_project: str = "supermimic"
   run_name: str | None = None
   log_root: str = "logs"
@@ -131,8 +135,9 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
   filter_config: FilterConfig = field(default_factory=FilterConfig)
   heading_dropout_probability: float = 0.25
   heading_rate_hz: tuple[float, float] = (0.5, 5.0)
-  heading_std: float = 0.05
-  xy_std: float = 0.05
+  heading_rate_sampling: Literal["log_uniform", "uniform"] = "log_uniform"
+  heading_std: float | tuple[float, ...] = 0.05
+  xy_std: float | tuple[float, ...] = 0.05
 
   initial_prior: GaussianStatePrior = field(default_factory=GaussianStatePrior)
   mean: MeanFitCfg = field(default_factory=MeanFitCfg)
@@ -165,9 +170,14 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
 
   @property
   def external_std(self):
+    """Fixed legacy replay noise, when all active components have a fixed std."""
+    heading = noise_range(self.heading_std, "heading_std")
+    if len(heading) != 1:
+      return None
     if self.estimator_inputs and self.estimator_inputs.policy_version == "v9":
-      return (self.xy_std, self.xy_std, self.heading_std)
-    return self.heading_std
+      xy = noise_range(self.xy_std, "xy_std")
+      return (xy[0], xy[0], heading[0]) if len(xy) == 1 else None
+    return heading[0]
 
   @classmethod
   def for_estimator_inputs(cls, group: EstimatorGroup = "mean", **kwargs):
@@ -192,12 +202,14 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
       or len(self.heading_rate_hz) != 2
       or any(not 0 <= v <= 50 for v in self.heading_rate_hz)
       or self.heading_rate_hz[0] > self.heading_rate_hz[1]
-      or not math.isfinite(self.xy_std)
-      or self.xy_std <= 0
-      or not math.isfinite(self.heading_std)
-      or self.heading_std <= 0
+      or self.heading_rate_sampling not in ("log_uniform", "uniform")
     ):
       raise ValueError("Invalid heading collection configuration")
+    if self.heading_rate_sampling == "log_uniform":
+      training_frequency_range(list(self.heading_rate_hz))
+    for name in ("heading_std", "xy_std"):
+      values = noise_range(getattr(self, name), name)
+      setattr(self, name, values[0] if len(values) == 1 else tuple(values))
     if inputs is None:
       if self.process_noise is not None:
         raise ValueError("Stochastic dynamics require the estimator input path")
@@ -337,6 +349,7 @@ def build_world_model(cfg: BaseRunnerCfg, env, device: str) -> WorldModel:
       "history_length > 1 requires actor_obs='proprio' (--runner.actor-obs proprio)"
     )
 
+  validate_tracking_reward(env.unwrapped.reward_manager, cfg.reward)
   obs, _ = env.reset()
   num_full_state, num_goals = unpack_obs_dims(obs)
   num_actions = env.num_actions
@@ -360,6 +373,7 @@ def build_world_model(cfg: BaseRunnerCfg, env, device: str) -> WorldModel:
     actor_obs_mode=cfg.actor_obs,
   ).to(device)
 
+  representation.reward_cfg = cfg.reward
   representation.bind(env.unwrapped, sim_context)
   if inputs is not None:
     if num_actions != 29 or abs(env.unwrapped.step_dt - 0.02) > 1e-8:
@@ -850,8 +864,10 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
       schema["tracking_error"] = FieldSpec(9)
       if estimator_inputs.policy_version == "v9":
         schema["xy"] = FieldSpec(2)
+        schema["xy_std"] = FieldSpec()
         schema["xy_valid"] = FieldSpec(dtype=torch.bool)
       schema["heading"] = FieldSpec()
+      schema["heading_std"] = FieldSpec()
       schema["heading_valid"] = FieldSpec(dtype=torch.bool)
     return schema
 
@@ -1311,7 +1327,7 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
           raise ValueError("A live belief provider requires a keyed posterior")
         prepared = provider.prepare(
           reuse_committed=True,
-          **self.collection_observations.filter_inputs(self._v8_packet),
+          collection_packet=self._v8_packet,
           measurement=sensor[..., :64],
           previous_action=sensor[..., 64:],
           reset_mask=self._measurement_reset,
@@ -1459,11 +1475,8 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       if self.replay_mode == "full":
         extra_fields.update(
           tracking_error=actor_td["history"][:, -1, 93:],
-          heading=self._v8_packet[0],
-          heading_valid=self._v8_packet[1],
+          **self._v8_packet,
         )
-        if len(self._v8_packet) == 4:
-          extra_fields.update(xy=self._v8_packet[2], xy_valid=self._v8_packet[3])
       if self.replay_mode == "full":
         alignment = self.motion_cmd.reference_alignment
         extra_fields["alignment_rotation"] = alignment.rotation

@@ -41,6 +41,17 @@ survival_masking = true # 默认：true；根据存活概率衰减 rollout 后�
 beta2 = 0.95 # 默认：0.95；策略 Adam 优化器的二阶矩衰减系数。
 grad_clip_value = 0.1 # 默认：0.1；策略梯度的逐元素裁剪阈值。
 
+[runner.reward]
+reward_version = "v2" # 默认 v2：身体速度按相对航向对齐；v1：世界系直接比较。
+motion_global_root_pos = 0.5 # 默认 0.5，根位置
+motion_global_root_ori = 0.5 # 默认 0.5，根姿态
+motion_body_pos = 1.0 # 默认 1.0，刚体位置
+motion_body_ori = 1.0 # 默认 1.0，刚体姿态
+motion_body_lin_vel = 1.0 # 默认 1.0，刚体线速度
+motion_body_ang_vel = 1.0 # 默认 1.0，刚体角速度
+action_rate_l2 = -0.1 # 默认 -0.1，动作变化惩罚
+joint_limit = -2.0 # 默认 -2.0，关节超限惩罚
+
 [env.sim.mujoco]
 iterations = 20 # 当前任务默认：10； 约束求解器的外层迭代上限。
 ls_iterations = 50 # 当前任务默认：20；每次线搜索的迭代上限。

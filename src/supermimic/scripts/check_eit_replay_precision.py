@@ -31,7 +31,10 @@ from supermimic.runners.run_config import (
 )
 from supermimic.runners.supermimic_runner import SuperMimicRunner, load_actor_checkpoint
 from supermimic.scripts.train_utils import create_env
-from supermimic.tasks.env_cfgs import configure_estimator_env_cfg
+from supermimic.tasks.env_cfgs import (
+  configure_estimator_env_cfg,
+  configure_tracking_reward,
+)
 from supermimic.utils.validation import check_covariance, validate_rotation
 
 
@@ -272,6 +275,7 @@ def main():
     store_compact_cov=False,
   )
   configure_estimator_env_cfg(env_cfg, max_episode_steps=loop_cfg.max_episode_steps)
+  configure_tracking_reward(env_cfg, cfg.reward)
   env = create_env(env_cfg, args.num_envs, "cpu")
   try:
     runner = SuperMimicRunner(env, cfg, task, device="cpu")

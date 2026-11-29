@@ -11,7 +11,10 @@ from pathlib import Path
 import torch
 
 from supermimic.belief import BeliefState
-from supermimic.collection_observations import fuse_recorded_packet
+from supermimic.collection_observations import (
+  fuse_recorded_packet,
+  recorded_packet_schedule,
+)
 from supermimic.critic_inputs import (
   CRITIC_INPUT_VERSION,
   BeliefCritic,
@@ -23,6 +26,7 @@ from supermimic.evaluation_diagnostics import PosteriorBins
 from supermimic.learners.two_stage_wm import process_nll
 from supermimic.models import Dynamics
 from supermimic.representations import GenCoordRepresentation
+from supermimic.reward_config import REWARD_WEIGHTS, TrackingRewardCfg
 from supermimic.runners.belief_training import parameter_digest
 from supermimic.runners.eit_inference import evaluation_config, load_hashed_checkpoint
 from supermimic.utils.lie_state import LieState, local_error
@@ -33,7 +37,8 @@ _CENSORED = {"clip_complete", "timeout", "evaluation_truncated"}
 
 def _validate_record(record, saved):
   if (
-    record.get("version") != "eit_diagnostic_episodes_v2"
+    record.get("version")
+    not in ("eit_diagnostic_episodes_v2", "eit_diagnostic_episodes_v3")
     or record.get("source") != "mujoco_evaluation"
     or record.get("split") != "diagnostic"
     or not record.get("episodes")
@@ -77,6 +82,15 @@ def _validate_record(record, saved):
         or not torch.isfinite(value).all()
       ):
         raise ValueError(f"Invalid recorded {key}")
+    if record["version"] == "eit_diagnostic_episodes_v3":
+      for name in ("heading_std", "xy_std") if "xy" in ep else ("heading_std",):
+        value = ep[name]
+        if (
+          value.shape != (n,)
+          or value.dtype != ep["heading"].dtype
+          or not (value.isfinite() & (value > 0)).all()
+        ):
+          raise ValueError(f"Invalid recorded {name}")
     for name in ("heading_valid", "xy_valid") if "xy" in ep else ("heading_valid",):
       if ep[name].dtype != torch.bool or ep[name].shape != (n,):
         raise ValueError(f"Invalid recorded {name}")
@@ -273,7 +287,11 @@ def _load_critic(saved, cfg, record, digest, device):
   value_cap = saved["policy"].get("bootstrap_value_cap")
   if saved["policy_config"]["value_clipping"]:
     if value_cap is None:
-      value_cap = record["max_step_reward"] / (1 - gamma)
+      value_cap = (
+        record["control_dt"]
+        * sum(max(0.0, getattr(cfg.reward, k)) for k in REWARD_WEIGHTS)
+        / (1 - gamma)
+      )
     if not math.isfinite(value_cap) or value_cap <= 0:
       raise ValueError("Invalid bootstrap value cap")
   else:
@@ -282,6 +300,7 @@ def _load_critic(saved, cfg, record, digest, device):
 
 
 def _posterior_stream(estimator, ep, device, external_std):
+  packets = recorded_packet_schedule(ep)
   prior = BeliefState(
     LieState.from_full(ep["prior_mean"][None].to(device)),
     ep["prior_covariance"][None].to(device),
@@ -290,7 +309,10 @@ def _posterior_stream(estimator, ep, device, external_std):
     belief, diagnostic = estimator.correct(
       prior, ep["sensor"][t : t + 1, :64].to(device), return_diagnostics=True
     )
-    belief = fuse_recorded_packet(estimator, belief, ep, slice(t, t + 1), external_std)
+    if packets and packets[t]:
+      belief = fuse_recorded_packet(
+        estimator, belief, ep, slice(t, t + 1), external_std
+      )
     yield belief, diagnostic
     if t + 1 < len(ep["reward"]):
       prior = estimator.predict(
@@ -299,7 +321,7 @@ def _posterior_stream(estimator, ep, device, external_std):
 
 
 @torch.no_grad()
-def score_frames(estimator, record, device, bins, critic_info):
+def score_frames(estimator, record, device, bins, critic_info, *, same_reward=True):
   critic, gamma, cap = critic_info if critic_info else (None, None, None)
   episodes = []
   errors, raw_errors = [], []
@@ -309,7 +331,7 @@ def score_frames(estimator, record, device, bins, critic_info):
     values = []
     sensor = ep["sensor"].to(device)
     for t, (belief, diagnostic) in enumerate(
-      _posterior_stream(estimator, ep, device, record["external_std"])
+      _posterior_stream(estimator, ep, device, record.get("external_std"))
     ):
       truth = LieState.from_full(ep["full_state"][t : t + 1].to(device))
       if bins is not None:
@@ -340,8 +362,9 @@ def score_frames(estimator, record, device, bins, critic_info):
       returns = None
       if ep["reason"] in _TERMINAL:
         returns = discounted_returns(ep["reward"], gamma)
-        errors.append(used - returns)
-        raw_errors.append(raw - returns)
+        if same_reward:
+          errors.append(used - returns)
+          raw_errors.append(raw - returns)
       else:
         censored_samples += n
         censored_episodes += 1
@@ -442,7 +465,21 @@ def diagnose(
       representation._default_joint_pos,
       config=cfg.filter_config,
     )
-    result.update(score_frames(estimator, record, device, bins, critic))
+    record_reward = (
+      TrackingRewardCfg.from_dict(record["eval_reward"])
+      if "eval_reward" in record
+      else TrackingRewardCfg.legacy()
+    )
+    same_reward = record_reward == cfg.reward
+    result.update(
+      score_frames(estimator, record, device, bins, critic, same_reward=same_reward)
+    )
+    if critic:
+      result["critic"].update(
+        reward_matches_training=same_reward,
+        record_reward=asdict(record_reward),
+        training_reward=asdict(cfg.reward),
+      )
   if imagined_horizon:
     if "critic" not in result or imagined_horizon < 1 or imagined_samples < 1:
       raise ValueError(

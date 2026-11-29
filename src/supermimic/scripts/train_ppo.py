@@ -12,11 +12,13 @@ from mjlab.tasks.registry import list_tasks, load_env_cfg
 
 import supermimic.tasks  # noqa: F401
 from supermimic.runners.ppo_runner import PpoRunner, PpoRunnerCfg
+from supermimic.scripts.config_utils import reward_cli_args
 from supermimic.scripts.train_utils import (
   create_env,
   download_registry_motions,
   setup_device,
 )
+from supermimic.tasks.env_cfgs import configure_tracking_reward
 
 
 @dataclass
@@ -49,7 +51,7 @@ def main() -> None:
   )
   args = tyro.cli(
     TrainConfig,
-    args=remaining_args,
+    args=reward_cli_args(remaining_args),
     default=TrainConfig.from_task(chosen_task),
     config=(tyro.conf.AvoidSubcommands, tyro.conf.FlagConversionOff),
   )
@@ -75,6 +77,7 @@ def main() -> None:
     args.runner.representation = "maxcoord"
     print("[INFO] Auto-detected maxcoord representation from task_id")
 
+  configure_tracking_reward(args.env, args.runner.reward)
   env = create_env(args.env, args.num_envs, device)
 
   # Init Runner

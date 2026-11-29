@@ -19,10 +19,12 @@ from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator import LieBeliefFilter
 from supermimic.motion_loader import motion_content_digest
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.eit_inference import load_evaluation_models
 from supermimic.runners.eit_snapshots import file_sha256
 from supermimic.scripts.eval_eit import evaluation_env_config
 from supermimic.scripts.train_utils import create_env
+from supermimic.tasks.env_cfgs import configure_tracking_reward
 from supermimic.utils.lie_state import LieState
 
 
@@ -95,7 +97,7 @@ def _rollout(actor, env, start, horizon, samples, gamma, generator):
   }
 
 
-def _compare_returns(imagined, ep, physical, gamma, same_policy):
+def _compare_returns(imagined, ep, physical, gamma, same_policy, same_reward=True):
   steps = imagined["steps"]
   estimate = imagined["return_mean"]
   complete = imagined["samples_with_unscored_tail"] == 0
@@ -121,7 +123,7 @@ def _compare_returns(imagined, ep, physical, gamma, same_policy):
     if complete and same_policy and full is not None
     else None,
     "critic_minus_model": physical["bootstrap_value"][0] - estimate
-    if complete
+    if complete and same_reward
     else None,
   }
 
@@ -154,6 +156,7 @@ def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
   if file_sha256(motion_file) != record["motion_sha256"]:
     raise ValueError("Recording's reference motion changed")
   env_cfg = evaluation_env_config(motion_file, record["seed"])
+  configure_tracking_reward(env_cfg, cfg.reward)
   env = create_env(env_cfg, 1, device)
   try:
     wm, actor = load_evaluation_models(
@@ -201,7 +204,12 @@ def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
 def compare_episode_heads(
   saved, cfg, record, critic_scores, horizon, samples, seed, device, *, motion_file=None
 ):
-  with _episode_head_environment(saved, cfg, record, samples, device, motion_file) as (
+  eval_cfg = replace(
+    cfg, reward=TrackingRewardCfg.from_dict(critic_scores["record_reward"])
+  )
+  with _episode_head_environment(
+    saved, eval_cfg, record, samples, device, motion_file
+  ) as (
     actor,
     imagined,
     estimator,
@@ -215,12 +223,19 @@ def compare_episode_heads(
       for ep, physical in zip(
         record["episodes"], critic_scores["episodes"], strict=True
       ):
-        start = _head(ep, imagined, estimator, digest, record["external_std"])
+        start = _head(ep, imagined, estimator, digest, record.get("external_std"))
         values = _rollout(
           actor, imagined, start, horizon, samples, critic_scores["gamma"], generator
         )
         values.update(
-          _compare_returns(values, ep, physical, critic_scores["gamma"], same_policy)
+          _compare_returns(
+            values,
+            ep,
+            physical,
+            critic_scores["gamma"],
+            same_policy,
+            critic_scores["reward_matches_training"],
+          )
         )
         rows.append(values)
     return {
@@ -277,7 +292,7 @@ def episode_head_actor_gradients(
     with torch.no_grad(), imagined.readonly_policy_motion():
       starts = BeliefRolloutStart.cat(
         [
-          _head(ep, imagined, estimator, digest, record["external_std"])
+          _head(ep, imagined, estimator, digest, record.get("external_std"))
           for ep in selected
         ]
       )

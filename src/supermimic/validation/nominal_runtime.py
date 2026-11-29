@@ -23,6 +23,7 @@ from supermimic.estimator_inputs import v8_actor_features
 from supermimic.motion_command import MotionCommand, MotionCommandCfg
 from supermimic.motion_loader import MotionLoader
 from supermimic.representations import GenCoordRepresentation
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.eit_inference import evaluation_config, load_evaluation_models
 from supermimic.scripts.train_utils import create_env
 from supermimic.tasks.task_spec import build_actor_obs_td
@@ -101,6 +102,9 @@ class NominalRuntime(ABC):
     self.use_graph = device.startswith("cuda")
     for key, checkpoint in saved.items():
       cfg_model = evaluation_config(checkpoint)
+      cfg_model.reward = (
+        TrackingRewardCfg()
+      )  # The paired study uses one scoring protocol.
       assert cfg_model.estimator_inputs is not None
       wm, actor = load_evaluation_models(self.env, cfg_model, checkpoint, device)
       self.actors[key], self.wms[key] = actor, wm
@@ -280,7 +284,13 @@ class NominalRuntime(ABC):
       self.raw.step_dt,
       self.device,
       self.manifest.get("xy_std"),
+      self.manifest.get("heading_std", 0.08),
     )
+    packet_rows = {
+      key: heading.scheduled_rows(noise_ids[sl])
+      for key, sl in filters
+      if self.manifest["heading_hz"] > 0
+    }
     self.gt_noise = heading.gt_noise
     if audit is not None:
       applied_heading = torch.zeros(max(plans), n, dtype=torch.bool, device=self.device)
@@ -351,7 +361,6 @@ class NominalRuntime(ABC):
             active[sl] & ~bad[sl] & ~filter_bad,
             frame,
             noise_ids[sl],
-            self.manifest["heading_std"],
           )
         if self.manifest["heading_hz"] > 0:
           result, filter_bad = heading.correct(
@@ -362,9 +371,9 @@ class NominalRuntime(ABC):
             active[sl] & ~bad[sl],
             frame,
             noise_ids[sl],
-            self.manifest["heading_std"],
             applied if applied is not None else audit_flags,
             xy_flags,
+            scheduled_rows=packet_rows[key][frame],
           )
         if applied is not None:
           if audit_flags is not None:
@@ -375,9 +384,12 @@ class NominalRuntime(ABC):
             result,
             self.filters[key],
             heading.valid[frame, noise_ids[sl]],
-            self.manifest["heading_std"] * heading.noise[frame, noise_ids[sl]],
+            heading.heading_std[frame, noise_ids[sl]]
+            * heading.noise[frame, noise_ids[sl]],
             applied,
             xy_flags,
+            heading.heading_std[frame, noise_ids[sl]],
+            None if heading.xy_std is None else heading.xy_std[frame, noise_ids[sl]],
           )
         bad[sl] |= filter_bad
         if recorder is not None and key == "belief":
@@ -457,7 +469,11 @@ class NominalRuntime(ABC):
             if bad_rows[i]:
               errors.append(rows[i])
             t_write = perf_counter()
-            persist(rows[i], status, plans[i], values, terms)
+            packet_stds = {
+              name: getattr(heading, name)[: len(values), noise_ids[i]].cpu().numpy()
+              for name in self.manifest.get("packet_std_fields", ())
+            }
+            persist(rows[i], status, plans[i], values, terms, **packet_stds)
             if (recorder is not None and rows[i].mode == MODE) or (
               root_history and self.routes[rows[i].mode][1]
             ):
@@ -525,7 +541,11 @@ class NominalRuntime(ABC):
     if audit is not None:
       controls = np.stack(audit_actions, axis=1)
       for i, count in enumerate(counts[:n].tolist()):
-        extras = {}
+        extras = {
+          "heading_std": heading.heading_std[:count, noise_ids[i]].cpu().numpy()
+        }
+        if heading.xy_std is not None:
+          extras["xy_std"] = heading.xy_std[:count, noise_ids[i]].cpu().numpy()
         if applied_heading is not None:
           extras["heading_applied"] = applied_heading[:count, i].cpu().numpy()
         if planar_available is not None:

@@ -55,9 +55,12 @@ def v8_training(
   )
   runner._schema.pop("xy", None)
   runner._schema.pop("xy_valid", None)
+  runner._schema.pop("xy_std", None)
   if version == "v9":
     runner._schema.update(
-      xy=FieldSpec(2, torch.float64), xy_valid=FieldSpec(dtype=torch.bool)
+      xy=FieldSpec(2, torch.float64),
+      xy_valid=FieldSpec(dtype=torch.bool),
+      xy_std=FieldSpec(dtype=torch.float64),
     )
   runner.replay_buffer = ReplayBuffer(
     runner._schema, buffer_size, 2, initial_prior=runner._wm.initial_prior
@@ -101,8 +104,7 @@ def v8_training(
       dict(
         actor_obs=sensor,
         tracking_error=obs["history"][:, -1, 93:],
-        heading=self._v8_packet[0],
-        heading_valid=self._v8_packet[1],
+        **self._v8_packet,
         action=action,
         prev_action=self.previous,
         episode_id=self._episode_id.clone(),
@@ -111,8 +113,6 @@ def v8_training(
         truncated=torch.zeros(2, dtype=torch.bool),
       )
     )
-    if version == "v9":
-      frame.update(dict(xy=self._v8_packet[2], xy_valid=self._v8_packet[3]))
     self.replay_buffer.insert(
       frame,
       head_priors=self.posterior_provider.state.head_priors,
@@ -314,9 +314,9 @@ def test_heading_schedule_dropout_frequency_partial_reset_and_rng(version):
     packet = source.packet(
       state, reset if t == 0 else ~reset, torch.full((3,), t), 0.02
     )
-    valid = packet[1]
+    valid = packet["heading_valid"]
     if version == "v9":
-      assert torch.equal(packet[3], valid)
+      assert torch.equal(packet["xy_valid"], valid)
     packets.append(valid)
   assert torch.equal(torch.stack(packets).sum(0), torch.full((3,), 10))
   previous = source.phase.clone()
@@ -341,7 +341,7 @@ def test_heading_schedule_dropout_frequency_partial_reset_and_rng(version):
     packet = dropout.packet(
       state, reset if t == 0 else ~reset, torch.full((3,), t), 0.02
     )
-    assert all(not field.any() for field in packet)
+    assert all(not v.any() for k, v in packet.items() if not k.endswith("_std"))
 
 
 @pytest.mark.parametrize("group", ["gt", "mean", "belief"])

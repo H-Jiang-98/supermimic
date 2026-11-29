@@ -25,6 +25,7 @@ from supermimic.belief_provider import belief_rollout
 from supermimic.learners.two_stage_wm import TwoStageWorldModelLearner
 from supermimic.models import MultiEncoderAE
 from supermimic.motion_loader import motion_content_digest
+from supermimic.reward_config import TrackingRewardCfg
 from supermimic.runners.eit_snapshots import (
   checkpoint_snapshot_interval,
   file_sha256,
@@ -309,6 +310,7 @@ class BeliefModelTraining:
           else {"snapshot_interval": self.snapshot_interval}
         ),
         "runner_config": asdict(runner.cfg),
+        "collection_rng": runner.collection_observations.state_dict(),
         "world_model": runner._wm.bundle(),
         "actor": actor_checkpoint(self.actor, runner.cfg),
         "learner": self.learner.state_dict(),
@@ -364,6 +366,16 @@ class BeliefModelTraining:
       else set()
     )
     saved_runner = dict(state.get("runner_config", {}))
+    # Historical model-only checkpoints saved the global RNG but no sensor streams.
+    has_sensor_rng = "collection_rng" in state
+    if (
+      has_sensor_rng
+      or self.continuous_collection
+      or "heading_rate_sampling" in saved_runner
+    ):
+      runner.collection_observations.validate_state_dict(state.get("collection_rng"))
+    saved_runner.setdefault("heading_rate_sampling", "uniform")
+    saved_runner.setdefault("reward", asdict(TrackingRewardCfg(reward_version="v1")))
     if (saved_runner.get("estimator_inputs") or {}).get("policy_version") == "v8":
       saved_runner.setdefault("xy_std", 0.05)
       saved_runner.setdefault("film_hidden_dims", (128, 64))
@@ -465,6 +477,8 @@ class BeliefModelTraining:
       torch.cuda.set_rng_state(cuda_rng, runner.device)
     self._output_checkpoint = None
     self._ready = False
+    if has_sensor_rng:
+      runner.collection_observations.load_state_dict(state["collection_rng"])
     self._restart_after_restore(state)
 
   def _restart_after_restore(self, state):

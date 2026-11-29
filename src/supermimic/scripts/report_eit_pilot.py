@@ -319,10 +319,15 @@ def _verify_diagnostic_record(
       terminal.add("clip_complete")
     censored = [ep for ep in episodes if ep["reason"] not in terminal]
     censored_frames = sum(len(ep["reward"]) for ep in censored)
+    same_reward = critic.get("reward_matches_training", True)
+    audit.data(
+      same_reward, f"{group}: critic needs a recording with the training reward"
+    )
+    expected_samples = frames - censored_frames if same_reward else 0
     for name in ("raw_value_error", "bootstrap_value_error"):
       audit.require(
-        critic.get(name, {}).get("samples") == frames - censored_frames,
-        f"{group}: critic {name} sample count differs from terminal recording frames",
+        critic.get(name, {}).get("samples") == expected_samples,
+        f"{group}: critic {name} sample count differs from comparable terminal recording frames",
       )
     audit.require(
       critic.get("censored_samples") == censored_frames
@@ -400,6 +405,7 @@ def _validated_sources(audit, p, saved_validation, *, frames=None):
             candidate.get(key) == scene.get(key)
             for scene in scenes
             for key in ("initial_prior", "measurement_noise")
+            if key != "initial_prior" or scene.get(key) is not None
           ),
           f"{candidate['group']}/{candidate['collected_frames']}: snapshot/scene estimator conditions differ",
         )

@@ -173,7 +173,11 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
   checkpoint, recording, motion = (
     tmp_path / name for name in ("training.pt", "record.pt", "motion.npz")
   )
-  with physical_runner(tmp_path, "belief") as runner:
+  from supermimic.reward_config import TrackingRewardCfg
+
+  with physical_runner(
+    tmp_path, "belief", reward=TrackingRewardCfg(action_rate_l2=-1.0)
+  ) as runner:
     runner.cfg.estimator_inputs = replace(runner.cfg.estimator_inputs, mode="train")
     EITTraining(runner).save(checkpoint)
   # A saved training cap must win over a newly constructed environment's bound.
@@ -190,6 +194,37 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
       gradient_seed=83,
       motion_file=motion,
     )
+  assert report["critic"]["reward_matches_training"]
+  evaluate(
+    checkpoint,
+    motion,
+    steps=2,
+    num_envs=1,
+    seed=76,
+    standard_reward=True,
+    record_path=recording,
+  )
+  # Terminated episodes have a known Monte Carlo return. It must still be
+  # excluded from critic errors when the reward definitions differ.
+  data = torch.load(recording, weights_only=True)
+  data["episodes"][0]["reason"] = "failure"
+  torch.save(data, recording)
+  with torch.compiler.set_stance("force_eager"):
+    standard = diagnose(
+      checkpoint,
+      recording,
+      mode="critic",
+      actor_gradients=True,
+      imagined_horizon=2,
+      gradient_seed=83,
+      motion_file=motion,
+    )
+  assert not standard["critic"]["reward_matches_training"]
+  assert standard["critic"]["episodes"][0]["discounted_return"] is not None
+  assert standard["critic"]["raw_value_error"]["samples"] == 0
+  assert standard["critic"]["bootstrap_value_error"]["rmse"] is None
+  assert standard["imagined"]["episodes"][0]["critic_minus_model"] is None
+  assert standard["actor_gradients"] == report["actor_gradients"]
   gradient = report["actor_gradients"]
   assert gradient["horizon"] == 32
   assert gradient["samples_per_start"] == 1

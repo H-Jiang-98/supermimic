@@ -23,7 +23,7 @@ v9 使用 `eval_eit_tracking_v9.toml` 评估 x/y/yaw 外源观测。v8 使用 `e
 | Mean-in-Loop | Mean actor 和自身滤波后验。 |
 | Belief-in-Loop | Belief actor 和自身滤波后验，FiLM 使用投影到当前跟踪误差空间的协方差。 |
 
-在跟踪或后验评估 TOML 的 `[study]` 中设置 `external_measurement_hz = 7.5` 可只评估 7.5 Hz，也可写 `external_measurement_hz = [0, 2.5, 10]` 扫描多档。支持 0–50 Hz，影响 v8 的 yaw 或 v9 的整组 x/y/yaw。GT 轨迹只在最低档运行一次，各档共用；包含 0 Hz 时才计算相对无外源包的差值。改变频率列表请使用新的输出目录。单 checkpoint 入口 `eval_eit --config <文件>` 可读取同一字段的单一频率，启用后每个回合都按该固定频率调度；省略配置时沿用 checkpoint 的频率和缺测概率。
+在跟踪或后验评估 TOML 的 `[study]` 中设置 `external_measurement_hz = 7.5` 可只评估 7.5 Hz，也可写 `external_measurement_hz = [0, 2.5, 10]` 扫描多档。支持 0–50 Hz，影响 v8 的 yaw 或 v9 的整组 x/y/yaw。GT 轨迹只在最低档运行一次，各档共用；包含 0 Hz 时才计算相对无外源包的差值。改变频率列表请使用新的输出目录。单 checkpoint 入口 `eval_eit --config <文件>` 可读取同一字段的单一频率，启用后每个回合都按该固定频率调度；省略频率配置时沿用 checkpoint 的频率和缺测概率。评估标准差由 `[study]` 的 `heading_std`（默认 `[0.08]` rad）和 v9 的 `xy_std`（默认 `[0.05]` m）控制。双值列表按包独立均匀抽样，相同场景和 seed 共用抽样。批量排名可通过 `batch_eval_eit freeze --config <文件>` 冻结同一组设置。
 
 正频率场景每条轨迹采用固定频率和随机初相，0 Hz 全程无包。各方法共享每个 clip/seed 的初始扰动、本体噪声、航向相位与标准化噪声，每帧读数使用该控制器自己轨迹的实际 yaw。每个有效包在本体更新之后、选动作之前融合一次。GT 的状态扰动使用独立随机流。
 

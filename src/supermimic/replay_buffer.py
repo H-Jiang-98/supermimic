@@ -611,6 +611,7 @@ class ReplayBuffer:
       "actor_obs",
       "heading",
       "heading_valid",
+      *(name for name in ("heading_std", "xy_std") if name in self._storage.keys()),
       *(("xy", "xy_valid") if "xy" in self._storage.keys() else ()),
     )[
       rows[:, None],

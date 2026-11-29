@@ -56,8 +56,10 @@ def training(seed=31, *, group="mean", buffer_size=8, replay_ratio=1):
   runner._schema.update(
     tracking_error=FieldSpec(9, torch.float64),
     heading=FieldSpec(dtype=torch.float64),
+    heading_std=FieldSpec(dtype=torch.float64),
     heading_valid=FieldSpec(dtype=torch.bool),
     xy=FieldSpec(2, torch.float64),
+    xy_std=FieldSpec(dtype=torch.float64),
     xy_valid=FieldSpec(dtype=torch.bool),
   )
   runner.replay_buffer = ReplayBuffer(

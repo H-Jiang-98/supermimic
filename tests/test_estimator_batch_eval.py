@@ -33,6 +33,7 @@ def candidate(frames):
     training_seed=2,
     collected_frames=frames,
     actor_steps=int(frames > 0),
+    initial_prior={"std": [0.03, 0.03, 0.2, 0.12, 0.006, 0.3]},
     sha256=f"{frames:064x}",
     training_motion_digest="training",
   )
@@ -491,3 +492,60 @@ def test_old_partial_configuration_manifest_requires_refreezing(tmp_path, monkey
   with pytest.raises(SystemExit) as error:
     batch.main()
   assert error.value.code == 2
+
+
+def test_batch_forwards_frozen_study_and_invalidates_noise_cache(tmp_path, monkeypatch):
+  import tomllib
+
+  monkeypatch.setattr(
+    batch,
+    "probe",
+    lambda *_: dict(
+      evaluation_motion_digest="clip",
+      clip_frames=8,
+      control_period_s=0.02,
+      timeout_steps=500,
+      timeout_s=10,
+    ),
+  )
+  conf = spec(tmp_path)
+  defaults = batch.freeze(conf, tmp_path)["validation"][0]
+  study = {
+    "heading_std": [0.02, 0.20],
+    "xy_std": [0.01, 0.09],
+    "external_measurement_hz": 5,
+  }
+  scene = batch.freeze(conf, tmp_path, study)["validation"][0]
+  c = dict(
+    candidate(10),
+    policy_version="v9",
+    path="model.pt",
+    initial_prior={"std": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.2, 0.12, 0.006, 0.3]},
+    measurement_noise=scene["measurement_noise"],
+  )
+  assert defaults["heading_std"] == [0.08] and defaults["xy_std"] == [0.05]
+  key = batch.task_key(c, scene)
+  assert scene["initial_prior"] is None
+  assert key != batch.task_key(candidate(10), scene)
+  assert key != batch.task_key(c, defaults)
+  monkeypatch.setattr(batch, "validate_scene", lambda _: None)
+
+  def evaluate(argv, *, check):
+    assert check
+    settings = Path(argv[argv.index("--config") + 1])
+    assert tomllib.loads(settings.read_text())["study"] == study
+    data = dict(
+      result(c, scene),
+      external_measurement_range_hz=[5, 5],
+      external_measurement_dropout_probability=0.0,
+    )
+    batch.write_json(Path(argv[argv.index("--output") + 1]), data)
+
+  monkeypatch.setattr(batch.subprocess, "run", evaluate)
+  path = tmp_path / "batch.json"
+  batch.execute(c, scene, path, key)
+  saved = batch.read_json(path)
+  assert len(batch.checked_episodes(saved["result"], c, scene)) == 2
+  saved["result"]["xy_std"] = [0.05]
+  with pytest.raises(ValueError, match="frozen scenario"):
+    batch.checked_episodes(saved["result"], c, scene)

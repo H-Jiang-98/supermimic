@@ -251,14 +251,8 @@ class TwoStageWorldModelLearner:
         f"No complete {cfg.window_frames}-frame training window in replay"
       )
     if covariance_sweep is not None and covariance_sweep.lambda_nll > 0:
-      if (
-        estimator is None
-        or estimator.dynamics is not self.dynamics
-        or heading_std is None
-      ):
-        raise ValueError(
-          "Covariance windows require the active dynamics filter and heading noise"
-        )
+      if estimator is None or estimator.dynamics is not self.dynamics:
+        raise ValueError("Covariance windows require the active dynamics filter")
     if not len(pairs):
       raise ValueError("No valid covariance training starts in replay")
 

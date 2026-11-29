@@ -6,7 +6,6 @@ already corrected *full* posterior; history padding is never a filter update.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -15,7 +14,7 @@ from typing import Literal, Required, TypedDict, Unpack, overload
 import torch
 
 from supermimic.belief import BeliefState, GaussianStatePrior
-from supermimic.estimator import CorrectionSummary, LieBeliefFilter
+from supermimic.estimator import CorrectionSummary, LieBeliefFilter, packet_std
 from supermimic.estimator_inputs import GaussianMeasurementConfig
 from supermimic.posterior_replay import pack_mean, unpack_mean
 from supermimic.utils.lie_state import STATE_LAYOUT_VERSION, TANGENT_VERSION, LieState
@@ -32,12 +31,13 @@ class _FrameInputs(TypedDict, total=False):
   episode_id: torch.Tensor | None
   time_index: torch.Tensor | None
   reset_truth: LieState | Callable[[torch.Tensor], LieState] | None
+  collection_packet: dict[str, torch.Tensor] | None
   heading: torch.Tensor | None
   heading_mask: torch.Tensor | None
-  heading_std: float | None
+  heading_std: float | torch.Tensor | None
   xy: torch.Tensor | None
   xy_mask: torch.Tensor | None
-  xy_std: float | None
+  xy_std: float | torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -200,7 +200,8 @@ class BeliefProvider:
     next_time,
     *,
     reuse_committed,
-  ) -> tuple[bool, bool]:
+    packet_mask,
+  ) -> tuple[bool, bool, int]:
     """Classify a retry or a successor with one device-to-host transfer."""
     self._check_index_layout(episode_id, len(reset), context.device)
     self._check_index_layout(time_index, len(reset), context.device)
@@ -226,13 +227,16 @@ class BeliefProvider:
         ).any()
       else:
         flags["context_changed"] = check_context.any()
+    # Include the sparse filter batch size in the existing frame dispatch transfer.
+    if packet_mask is not None:
+      flags["packet_count"] = packet_mask.sum()
     results = dict(zip(flags, torch.stack(tuple(flags.values())).tolist(), strict=True))
     if results["negative"]:
       raise ValueError("Frame indices must be nonnegative")
     if results.get("cached"):
       if results["context_changed"]:
         raise ValueError("Cached posterior context changed; rebuild or reset")
-      return True, results["has_reset"]
+      return True, bool(results["has_reset"]), 0
     if not results["ordered"]:
       raise ValueError(
         "Requested frame does not follow the committed episode/time_index"
@@ -241,7 +245,7 @@ class BeliefProvider:
       raise ValueError("Episode reset requires a new episode_id")
     if results.get("context_changed"):
       raise ValueError("Context changed for live slots; reset or restore explicitly")
-    return False, results["has_reset"]
+    return False, bool(results["has_reset"]), results.get("packet_count", 0)
 
   def lookup(self, episode_id, time_index, context):
     """Return the committed Q for exactly these frames, or None for a new frame."""
@@ -281,12 +285,13 @@ class BeliefProvider:
     time_index: torch.Tensor | None = None,
     reset_truth: LieState | Callable[[torch.Tensor], LieState] | None = None,
     reuse_committed: bool = False,
+    collection_packet: dict[str, torch.Tensor] | None = None,
     heading: torch.Tensor | None = None,
     heading_mask: torch.Tensor | None = None,
-    heading_std: float | None = None,
+    heading_std: float | torch.Tensor | None = None,
     xy: torch.Tensor | None = None,
     xy_mask: torch.Tensor | None = None,
-    xy_std: float | None = None,
+    xy_std: float | torch.Tensor | None = None,
   ) -> PreparedBelief | BeliefState:
     """Compute a candidate, or return the committed belief on a keyed collection retry.
 
@@ -306,6 +311,21 @@ class BeliefProvider:
         raise ValueError("reset_mask must be a boolean batch vector")
       if reset_mask.device != measurement.device:
         raise ValueError("reset_mask must be on the measurement device")
+      if collection_packet is not None:
+        # The collector draws these tensors from ranges checked at configuration load.
+        if any(
+          v is not None
+          for v in (heading, heading_mask, heading_std, xy, xy_mask, xy_std)
+        ):
+          raise ValueError(
+            "Supply either a collection packet or individual measurements"
+          )
+        heading = collection_packet["heading"]
+        heading_mask = collection_packet["heading_valid"]
+        heading_std = collection_packet["heading_std"]
+        xy = collection_packet.get("xy")
+        xy_mask = collection_packet.get("xy_valid")
+        xy_std = collection_packet.get("xy_std")
       if heading is None:
         if heading_mask is not None or heading_std is not None:
           raise ValueError("Heading packets require values, a mask and noise std")
@@ -319,13 +339,16 @@ class BeliefProvider:
           or heading_mask.dtype != torch.bool
           or heading_mask.device != measurement.device
           or heading_std is None
-          or not math.isfinite(heading_std)
-          or heading_std <= 0
         ):
           raise ValueError("Invalid heading packet layout or noise std")
+        heading_std = packet_std(
+          heading_std, heading, "heading", check_values=collection_packet is None
+        )
+      packet_mask = heading_mask
       if xy is not None or xy_mask is not None or xy_std is not None:
         if (
           heading is None
+          or heading_mask is None
           or xy is None
           or xy.shape != (batch, 2)
           or xy.device != measurement.device
@@ -335,10 +358,12 @@ class BeliefProvider:
           or xy_mask.dtype != torch.bool
           or xy_mask.device != measurement.device
           or xy_std is None
-          or not math.isfinite(xy_std)
-          or xy_std <= 0
         ):
           raise ValueError("Invalid planar packet values, mask or position noise")
+        xy_std = packet_std(
+          xy_std, heading, "xy", check_values=collection_packet is None
+        )
+        packet_mask = heading_mask | xy_mask
       if context is None:
         if self.state is None:
           raise ValueError("Initial provider call requires explicit context")
@@ -365,7 +390,7 @@ class BeliefProvider:
         next_time = torch.where(reset_mask, 0, self.state.time_index + 1)
       episode_id = next_episode if episode_id is None else episode_id.clone()
       time_index = next_time if time_index is None else time_index.clone()
-      cached_frame, has_reset = self._classify_frame(
+      cached_frame, has_reset, packet_count = self._classify_frame(
         episode_id,
         time_index,
         reset_mask,
@@ -373,6 +398,7 @@ class BeliefProvider:
         next_episode,
         next_time,
         reuse_committed=reuse_committed,
+        packet_mask=packet_mask,
       )
       if cached_frame:
         assert self.state is not None
@@ -476,36 +502,30 @@ class BeliefProvider:
           lower = lower.index_copy(0, ids, piece.covariance_sqrt)
         belief = BeliefState(LieState(**fields), covariance_sqrt=lower)
       summary = {"innovation_norm": measurement.new_zeros(batch)}
-      if xy is not None:
-        assert heading is not None and heading_mask is not None and xy_mask is not None
-        assert xy_std is not None and heading_std is not None
-        ids = (xy_mask | heading_mask).nonzero().flatten()
+      if packet_mask is not None:
+        assert heading is not None and heading_mask is not None
+        assert isinstance(heading_std, torch.Tensor)
         skipped = heading_mask.new_zeros((), dtype=torch.long)
-        if len(ids):
-          corrected, _, yaw_used = self.estimator.correct_planar_kernel(
-            belief.index(ids),
-            xy[ids],
-            heading[ids],
-            xy_mask[ids],
-            heading_mask[ids],
-            measurement.new_tensor([xy_std, xy_std, heading_std]),
-          )
+        if packet_count:
+          ids = packet_mask.nonzero_static(size=packet_count).flatten()
+          if xy is not None:
+            assert xy_mask is not None and isinstance(xy_std, torch.Tensor)
+            corrected, _, applied = self.estimator.correct_planar_kernel(
+              belief.index(ids),
+              xy[ids],
+              heading[ids],
+              xy_mask[ids],
+              heading_mask[ids],
+              torch.stack((xy_std[ids], xy_std[ids], heading_std[ids]), -1),
+            )
+          else:
+            corrected, applied = self.estimator.correct_heading_kernel(
+              belief.index(ids), heading[ids], heading_std[ids, None]
+            )
+            if self.estimator.config.validate_numerics:
+              corrected.validate()
+          skipped = (heading_mask[ids] & ~applied).sum()
           belief = belief.index_copy(ids, corrected)
-          skipped = (heading_mask[ids] & ~yaw_used).sum()
-        summary["heading_skipped"] = skipped
-      elif heading is not None:
-        assert heading_mask is not None and heading_std is not None
-        skipped = heading_mask.new_zeros((), dtype=torch.long)
-        heading_ids = heading_mask.nonzero().flatten()
-        if len(heading_ids):
-          corrected, applied = self.estimator.correct_heading(
-            belief.index(heading_ids),
-            heading[heading_ids],
-            heading_std,
-            return_applied=True,
-          )
-          skipped = (~applied).sum()
-          belief = belief.index_copy(heading_ids, corrected)
         summary["heading_skipped"] = skipped
       if not track_grad:
         belief, context = belief.detach(), context.detach()

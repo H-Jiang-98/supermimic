@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from supermimic.belief import GaussianStatePrior
 from supermimic.belief_provider import BeliefProvider
 from supermimic.posterior_replay import pack_mean
 from supermimic.replay_buffer import ReplayBuffer
@@ -37,11 +38,9 @@ def test_restore_real_heads_before_collection_and_after_partial_reset():
   )
   runner.reset_collection()
 
-  def draw_prior(*, measurement, context, env_ids):
-    prior = template.index(env_ids).clone()
-    prior.mean.position.add_(torch.rand_like(prior.mean.position))
-    return prior
-
+  draw_prior = GaussianStatePrior.from_settings(
+    dict(position=[0.04, 0.05, 0.06], attitude=[0.01, 0.02, 0.03])
+  )
   source = BeliefProvider(real.estimator, draw_prior)
   for step, expected_head_rows in enumerate(([0, 1, 2], [0])):
     sensor = runner._sim_history[:, -1]
@@ -49,6 +48,7 @@ def test_restore_real_heads_before_collection_and_after_partial_reset():
       measurement=sensor[:, :64],
       previous_action=sensor[:, 64:],
       reset_mask=runner._measurement_reset,
+      reset_truth=template.mean.index,
       episode_id=runner._episode_id,
       time_index=runner._time_index,
       context=runner._sim_context.read(runner.env.unwrapped),
@@ -78,6 +78,10 @@ def test_restore_real_heads_before_collection_and_after_partial_reset():
     assert torch.equal(snapshot["head_priors"]["episode_id"], episodes[rows])
     for i, row in enumerate(expected_head_rows):
       recorded, _ = runner.replay_buffer.episode_prefix(episodes[row].item(), 0)
+      torch.testing.assert_close(
+        recorded.covariance_sqrt.diagonal()[:6],
+        recorded.covariance_sqrt.new_tensor(draw_prior.pose_axes),
+      )
       torch.testing.assert_close(
         pack_mean(recorded.mean), snapshot["head_priors"]["mean"][i]
       )

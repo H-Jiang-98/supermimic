@@ -21,9 +21,11 @@ def _finite(value: object) -> TypeGuard[int | float]:
 
 
 def critic_score_status(critic):
-  """Distinguish missing evidence from valid, entirely censored critic scores."""
+  """Explain whether the recording supplies comparable critic targets."""
   if not critic:
     return "missing"
+  if critic.get("reward_matches_training") is False:
+    return "unscorable_reward_mismatch"
   if critic["bootstrap_value_error"]["samples"] > 0:
     return "scored"
   return "unscorable_censored"

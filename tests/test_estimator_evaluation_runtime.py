@@ -5,7 +5,11 @@ from dataclasses import replace
 import pytest
 import torch
 
-from supermimic.evaluation_diagnostics import PosteriorBins, rpv_ellipsoid
+from supermimic.evaluation_diagnostics import (
+  EpisodeRecorder,
+  PosteriorBins,
+  rpv_ellipsoid,
+)
 from supermimic.runners.eit_inference import EITPolicyAdapter
 from supermimic.runners.eit_training import EITTraining
 from supermimic.runners.exporter import export_eit_actor, load_eit_backend
@@ -170,6 +174,16 @@ def test_seeded_gaussian_coverage_and_streaming_bins():
     assert together["coverage_95"] == pytest.approx(0.95, abs=0.025)
 
 
+def test_packet_recording_trims_each_slot_at_termination():
+  recorder = EpisodeRecorder(2)
+  std = torch.tensor([[0.02, 0.11], [0.05, 0.12], [0.09, 0.16]])
+  recorder.packets["heading_std"] = list(std.unbind())
+  recorder.priors = {0: {}, 1: {}}
+  first, second = recorder.episodes([{"length": 1}, {"length": 3}])
+  torch.testing.assert_close(first["heading_std"], std[:1, 0])
+  torch.testing.assert_close(second["heading_std"], std[:, 1])
+
+
 def test_recording_and_diagnostics_preserve_physical_frames_and_rng(
   tmp_path, monkeypatch
 ):
@@ -219,6 +233,7 @@ def test_recording_and_diagnostics_preserve_physical_frames_and_rng(
     assert all(torch.equal(a, b) for a, b in zip(left, right, strict=True))
   record = torch.load(tmp_path / "episodes.pt", weights_only=True)
   for episode in record["episodes"]:
+    assert episode["heading_std"].eq(0.08).all() and episode["xy_std"].eq(0.05).all()
     assert episode["time_index"].tolist() == list(range(episode["length"]))
     assert episode["reason"] == result["episodes"][episode["env_id"]]["reason"]
     assert episode["reward"].sum().item() == pytest.approx(episode["return"])

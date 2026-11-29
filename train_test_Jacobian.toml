@@ -15,8 +15,8 @@ gt_rotation_std = 0.03
 gt_position_std = 0.03
 gt_velocity_std = 0.20
 heading_dropout_probability = 0.25
-external_measurement_hz = [0.5, 5.0] # 每回合均匀抽取；写 2.5 表示固定 2.5 Hz，0 关闭。
-heading_std = 0.05
+external_measurement_hz = [0.5, 5.0] # 每回合按对数均匀分布抽取；写 2.5 表示固定 2.5 Hz，0 关闭。
+heading_std = [0.02, 0.20] # 每包独立抽取（弧度）
 jacobian_backend = "increment"
 eager = false
 policy_cuda_graphs = true
@@ -58,6 +58,17 @@ film_hidden_dims = [256, 128]
 critic_hidden_dims = [256, 128]
 jacobian_batch_chunk_size = 1024
 
+[reward]
+reward_version = "v2" # 默认 v2：身体速度按相对航向对齐；v1：世界系直接比较。
+motion_global_root_pos = 0.5 # 默认 0.5，根位置
+motion_global_root_ori = 0.5 # 默认 0.5，根姿态
+motion_body_pos = 1.0 # 默认 1.0，刚体位置
+motion_body_ori = 1.0 # 默认 1.0，刚体姿态
+motion_body_lin_vel = 1.0 # 默认 1.0，刚体线速度
+motion_body_ang_vel = 1.0 # 默认 1.0，刚体角速度
+action_rate_l2 = -0.1 # 默认 -0.1，动作变化惩罚
+joint_limit = -2.0 # 默认 -2.0，关节超限惩罚
+
 ["wm validation"]
 validation_stride = 10
 validation_batch_size = 128
@@ -70,8 +81,8 @@ iterations = 20
 ls_iterations = 50
 
 [initial_belief]
-attitude = 0.03
-position = 0.03
+attitude = [0.03, 0.03, 0.03] # 机体局部 roll、pitch、yaw 标准差，弧度
+position = [0.03, 0.03, 0.03] # 机体局部 x、y、z 标准差，米
 body_linear_velocity = 0.20
 angular_velocity = 0.12
 joint_position = 0.006
