@@ -6,7 +6,7 @@ checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
 # 留空时按原流程准备初始化。可填绝对路径或相对 checkpoint_root 的路径，多 seed 用 {seed}。
 # 例如 "eit_v8_Lafan_h32_2048envs_belief_NLLsweep_stride1_30k/init/seed{seed}.pt"
 initialization_file = ""
-experiment = "eit_v8_Lafan_h32_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
+experiment = "eit_v8_Lafan_h32_belief_long_episode_2048envs_stride1" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
 
 [training]
 policy_version = "v8"
@@ -45,7 +45,7 @@ policy_lr = 2e-4
 critic_lr = 2e-4
 policy_updates = 1
 policy_batch_size = 2048
-policy_microbatch_size = 1024
+policy_microbatch_size = 2048
 policy_horizon = 32
 samples = 1
 critic_epochs = 5
@@ -60,7 +60,7 @@ film_hidden_dims = [256, 128] # FiLM MLP 隐藏层；列表长度控制深度，
 # 三组使用相同 FiLM 形状；仅 belief 启用并训练，GT/mean 旁路。
 # 输出层保持零初始化；学习率沿用 policy_lr。
 critic_hidden_dims = [256, 128]
-jacobian_batch_chunk_size = 512
+jacobian_batch_chunk_size = 1024
 
 # 仅划分 world model fitting 的训练/在线验证数据；policy 使用所有有效后验起点。
 # 验证与训练均从有效窗口/相邻转移对中均匀、有放回抽样。
@@ -86,16 +86,16 @@ angular_velocity = 0.12
 joint_position = 0.006
 joint_velocity = 0.30
 
-[methods.gt]
-gpus = [4]
-seeds = [2027]
-residual_actor = true
+#[methods.gt]
+#gpus = [4]
+#seeds = [2027]
+#residual_actor = true
 
-[[methods.mean]]
-gpus = [0]
-seeds = [2027]
-residual_actor = true
-lambda_NLL = 0
+#[[methods.mean]]
+#gpus = [0]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 0
 
 #[[methods.mean]]
 #gpus = [0]
@@ -104,13 +104,13 @@ lambda_NLL = 0
 #lambda_NLL = 1
 
 [[methods.belief]]
-gpus = [1]
+gpus = [0]
 seeds = [2027]
 residual_actor = true
 lambda_NLL = 0
 
-[[methods.belief]]
-gpus = [2]
-seeds = [2027]
-residual_actor = true
-lambda_NLL = 1
+#[[methods.belief]]
+#gpus = [2]
+#seeds = [2027]
+#residual_actor = true
+#lambda_NLL = 1
