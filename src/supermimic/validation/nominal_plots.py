@@ -32,6 +32,42 @@ def axes_style(ax, grid_axis):
   ax.tick_params(labelsize=9)
 
 
+def frequency_inset(ax, rows, modes, metrics):
+  """Expand the measured 0.1–2 Hz range on a log frequency axis."""
+  selected = [row for row in rows if 0.1 <= row["heading_hz"] <= 2]
+  rates = sorted({row["heading_hz"] for row in selected})
+  if len(rates) < 2:
+    return
+  ax.tick_params(axis="x", labelrotation=45)
+  inset = ax.inset_axes([0.30, 0.43, 0.66, 0.50])
+  for index, mode in enumerate(modes):
+    data = sorted(
+      (row for row in selected if row["mode"] == mode), key=lambda r: r["heading_hz"]
+    )
+    if not data:
+      continue
+    x = [row["heading_hz"] for row in data]
+    for metric, style in metrics:
+      color = f"C{index}"
+      inset.plot(x, [row[metric] for row in data], style, color=color, lw=1, ms=2)
+      if metric + "_lo" in data[0]:
+        inset.fill_between(
+          x,
+          [row[metric + "_lo"] for row in data],
+          [row[metric + "_hi"] for row in data],
+          color=color,
+          alpha=0.1,
+        )
+  inset.set_xscale("log")
+  ticks = rates if len(rates) <= 5 else [rates[0], rates[-1]]
+  inset.set_xticks(ticks, [f"{rate:g}" for rate in ticks])
+  inset.minorticks_off()
+  inset.yaxis.set_major_locator(MaxNLocator(3))
+  inset.tick_params(labelsize=6, length=2, pad=1)
+  inset.set_title("Zoom · Hz (log)", fontsize=7, pad=2)
+  inset.grid(axis="y", alpha=0.2)
+
+
 def plot_tracking(folder, summary, clips, bootstrap_samples):
   modes = list(summary)
   fig = figure((11.4, 3.8))

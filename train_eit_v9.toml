@@ -6,7 +6,7 @@ checkpoint_root = "/mnt/cpfs/zbl-cpfs-new/CKPT/leojiang/supermimic_ws"
 # 留空时按原流程准备初始化。可填绝对路径或相对 checkpoint_root 的路径，多 seed 用 {seed}。
 # 例如 "eit_v9_Lafan_h32_2048envs_belief_NLLsweep_stride1_30k/init/seed{seed}.pt"
 initialization_file = ""
-experiment = "eit_v9_Lafan_h32_3_methods_episode_4096envs_compact_cov" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
+experiment = "eit_v9_Lafan_h32_reward_tuning_4096envs_compact_cov" # 输出：checkpoint_root/experiment/seed<seed>/<方法>/
 
 [training]
 policy_version = "v9"
@@ -22,7 +22,7 @@ eager = false # CUDA 默认编译训练热点，true 用于 eager 对照。
 policy_cuda_graphs = true # 完整 actor–critic 更新单图回放；actor 尾批整次回退，eager=true 关闭。
 num_envs = 4096
 max_episode_steps = 500 # 每个环境单个 episode 的控制步上限。当前 50 Hz 下为 20 秒。
-max_iterations = 30_000 # 每个环境的累计物理步数
+max_iterations = 50_000 # 每个环境的累计物理步数
 buffer_size = 1000
 replay_ratio = 16
 sampling_mode = "return"
@@ -65,8 +65,8 @@ jacobian_batch_chunk_size = 1024
 
 [reward]
 reward_version = "v2" # 默认 v2：身体速度按相对航向对齐；v1：世界系直接比较。
-motion_global_root_pos = 0.5 # 默认 0.5，根位置
-motion_global_root_ori = 0.5 # 默认 0.5，根姿态
+motion_global_root_pos = 1.0 # 默认 0.5，根位置
+motion_global_root_ori = 1.0 # 默认 0.5，根姿态
 motion_body_pos = 1.0 # 默认 1.0，刚体位置
 motion_body_ori = 1.0 # 默认 1.0，刚体姿态
 motion_body_lin_vel = 1.0 # 默认 1.0，刚体线速度
@@ -91,17 +91,25 @@ ls_iterations = 50 # 当前任务默认：20；每次线搜索的迭代上限。
 # 方法可共用 GPU；每张卡同时只跑一个进程。删除整个方法表即可跳过该方法。
 
 [initial_belief]
-attitude = [0.03, 0.03, 0.03] # 机体局部 roll、pitch、yaw 标准差，弧度
-position = [0.03, 0.03, 0.03] # 机体局部 x、y、z 标准差，米
+attitude = [0.03, 0.03, 0.1] # 机体局部 roll、pitch、yaw 标准差，弧度
+position = [0.05, 0.05, 0.01] # 机体局部 x、y、z 标准差，米
 body_linear_velocity = 0.20
 angular_velocity = 0.12
 joint_position = 0.006
 joint_velocity = 0.30
 
 [methods.gt]
+gpus = [0]
+seeds = [2027]
+residual_actor = true
+cov_fit_transition_jacobian_grad = true
+policy_transition_jacobian_grad = false
+
+[[methods.mean]]
 gpus = [1]
 seeds = [2027]
 residual_actor = true
+lambda_NLL = 1
 cov_fit_transition_jacobian_grad = true
 policy_transition_jacobian_grad = false
 
@@ -109,15 +117,16 @@ policy_transition_jacobian_grad = false
 gpus = [2]
 seeds = [2027]
 residual_actor = true
-lambda_NLL = 1
+lambda_NLL = 0.5
 cov_fit_transition_jacobian_grad = true
 policy_transition_jacobian_grad = false
+
 
 [[methods.belief]]
 gpus = [3]
 seeds = [2027]
 residual_actor = true
-lambda_NLL = 1
+lambda_NLL = 0.5
 cov_fit_transition_jacobian_grad = true
 policy_transition_jacobian_grad = false
 
