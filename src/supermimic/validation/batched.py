@@ -58,13 +58,17 @@ class CapturedFilter:
     self.estimator = estimator
     self.graph = None
 
-  def __call__(self, mean, lower, action, context, measurement, *, measurement_std):
+  def __call__(
+    self, mean, lower, action, context, measurement, *, measurement_std, history=None
+  ):
     incoming = [getattr(mean, f.name) for f in fields(mean)] + [
       lower,
       action,
       context,
       measurement,
     ]
+    if history is not None:
+      incoming.append(history)
     if self.graph is None:
       self.buffers = [value.clone() for value in incoming]
       # Graph inputs allocated outside capture must remain owned for its lifetime.
@@ -73,7 +77,10 @@ class CapturedFilter:
 
       def run():
         return self.estimator.predict_correct_kernel(
-          static_mean, *self.buffers[6:], measurement_std=self.measurement_std
+          static_mean,
+          *self.buffers[6:10],
+          measurement_std=self.measurement_std,
+          **({"history": self.buffers[10]} if history is not None else {}),
         )
 
       stream = torch.cuda.Stream(device=lower.device)

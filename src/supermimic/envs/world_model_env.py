@@ -463,7 +463,14 @@ class WorldModelEnv(ABC):
         for position in positions:
           for k in range(next_step, position + 1):
             predicted = estimator.predict(
-              current, frames["action"][k - 1 : k], frames["sim_ctx"][k - 1 : k]
+              current,
+              frames["action"][k - 1 : k],
+              frames["sim_ctx"][k - 1 : k],
+              **(
+                {"history": sensors[(k - 1 + offsets).clamp_min(0)][None]}
+                if getattr(self.dynamics, "use_prio_history_for_cov", False)
+                else {}
+              ),
             )
             current = estimator.correct(predicted, sensors[k : k + 1, :64])
             if packets and packets[k]:
@@ -1099,6 +1106,7 @@ class WorldModelEnv(ABC):
             f"Retry must reuse the same differentiable {name} tensor or reset"
           )
     candidate = frame.provider.prepare(
+      history=self._cov_history(),
       measurement=pending["sensor"][..., :64],
       previous_action=pending["actions"],
       reset_mask=torch.zeros(self.num_envs, dtype=torch.bool, device=actions.device),
@@ -1321,6 +1329,11 @@ class WorldModelEnv(ABC):
       config=self._eit_critic_config(),
       group=self.estimator_input_config.group,
     )
+
+  def _cov_history(self):
+    if getattr(self.dynamics, "use_prio_history_for_cov", False):
+      return self._sensor_history()[..., :93]
+    return None
 
   def _wm_step(
     self,

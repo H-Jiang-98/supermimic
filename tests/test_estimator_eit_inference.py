@@ -37,7 +37,9 @@ from supermimic.tasks.env_cfgs import (
 
 
 @contextmanager
-def physical_runner(tmp_path, group="belief", *, reward=DEFAULT_TRACKING_REWARD):
+def physical_runner(
+  tmp_path, group="belief", *, reward=DEFAULT_TRACKING_REWARD, history_cov=False
+):
   motion = tmp_path / "motion.npz"
   stationary_motion(motion)
   env_cfg = configure_estimator_env_cfg(gencoord_env_cfg())
@@ -50,7 +52,9 @@ def physical_runner(tmp_path, group="belief", *, reward=DEFAULT_TRACKING_REWARD)
     dynamics_hidden_dims=(12,),
     actor_hidden_dims=(12,),
     critic_hidden_dims=(12,),
-    process_noise=ProcessNoiseConfig(hidden_dims=(8,)),
+    process_noise=ProcessNoiseConfig(
+      hidden_dims=(8,), use_prio_history_for_cov=history_cov
+    ),
     buffer_size=8,
     sampling_mode="start",
   )
@@ -103,11 +107,19 @@ def runner_action(runner, obs):
   return inputs, runner.wm_env.limit_actions(runner.policy_learner.actor(inputs))
 
 
-@pytest.mark.parametrize("group", ["gt", "mean", "belief"])
+@pytest.mark.parametrize(
+  "group,history_cov",
+  [("gt", False), ("mean", False), ("belief", False), ("belief", True)],
+)
 def test_adapter_matches_collection_features_posterior_and_actions_across_reset(
-  tmp_path, group
+  tmp_path, group, history_cov
 ):
-  with physical_runner(tmp_path, group) as runner, torch.inference_mode():
+  with (
+    physical_runner(tmp_path, group, history_cov=history_cov) as runner,
+    torch.inference_mode(),
+  ):
+    if history_cov:
+      runner._dynamics.noise_head[-1].weight.normal_(std=0.01)
     actor = runner.policy_learner.actor
     adapter = EITPolicyAdapter(runner.env, actor, runner._wm, runner.cfg)
     before = deepcopy(actor.state_dict())

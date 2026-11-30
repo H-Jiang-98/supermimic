@@ -39,6 +39,7 @@ def graph_policy(tmp_path):
     return_training=False,
     integrated=False,
     residual_actor=False,
+    history_cov=False,
     policy_version="v9",
     film_hidden_dims=(128, 64),
   ):
@@ -57,7 +58,9 @@ def graph_policy(tmp_path):
       estimator_inputs=EITInputConfig(
         group=group, residual_actor=residual_actor, policy_version=policy_version
       ),
-      process_noise=ProcessNoiseConfig(hidden_dims=(8,)),
+      process_noise=ProcessNoiseConfig(
+        hidden_dims=(8,), use_prio_history_for_cov=history_cov
+      ),
       filter_config=FilterConfig(jacobian_backend=backend),
       dynamics_hidden_dims=(16,),
       actor_hidden_dims=(16, 12, 8),
@@ -78,7 +81,20 @@ def graph_policy(tmp_path):
     training = EITTraining(
       runner,
       EITTrainingCfg(
-        validation_stride=2, validation_batch_size=2, posterior_save_stride=1
+        validation_stride=2,
+        validation_batch_size=2,
+        posterior_save_stride=1,
+        **(
+          dict(
+            lambda_nll=1.0,
+            cov_num_windows=4,
+            cov_horizon=2,
+            cov_validation_horizon=2,
+            cov_validation_windows=2,
+          )
+          if history_cov
+          else {}
+        ),
       ),
       policy_cfg=BeliefPolicyLearnerCfg(
         batch_size=2,
@@ -410,18 +426,25 @@ def test_optimizer_learning_rates_are_live_or_recaptured(graph_policy):
 
 @pytest.mark.filterwarnings("error:The AccumulateGrad node")
 @pytest.mark.parametrize(
-  "policy_version,group",
-  [("v9", "belief"), ("v8", "gt"), ("v8", "mean"), ("v8", "belief")],
+  "policy_version,group,history_cov",
+  [
+    ("v9", "belief", True),
+    ("v9", "belief", False),
+    ("v8", "gt", False),
+    ("v8", "mean", False),
+    ("v8", "belief", False),
+  ],
 )
 def test_online_model_policy_graph_save_and_resume(
-  graph_policy, tmp_path, policy_version, group
+  graph_policy, tmp_path, policy_version, group, history_cov
 ):
   training, _ = graph_policy(
     group,
+    history_cov=history_cov,
     return_training=True,
     integrated=True,
     policy_version=policy_version,
-    compiled=policy_version == "v8",
+    compiled=history_cov or policy_version == "v8",
     residual_actor=policy_version == "v8",
   )
   model_before = deepcopy(training.runner._dynamics.state_dict())

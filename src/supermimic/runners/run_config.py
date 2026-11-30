@@ -155,6 +155,8 @@ def load_runner_cfg(run_config: dict[str, Any]) -> SuperMimicRunnerCfg:
     terms = run_config.get("env_cfg", {}).get("rewards")
     raw["reward"] = dataclasses.asdict(TrackingRewardCfg.legacy(terms))
   raw.setdefault("heading_rate_sampling", "uniform")
+  if isinstance(raw.get("process_noise"), dict):
+    raw["process_noise"] = {"use_prio_history_for_cov": False, **raw["process_noise"]}
   inputs = raw.get("estimator_inputs")
   if (
     inputs is None or isinstance(inputs, dict) and inputs.get("policy_version") == "v8"

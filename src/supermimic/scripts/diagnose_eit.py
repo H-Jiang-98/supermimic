@@ -184,12 +184,16 @@ def score_process(dynamics, representation, episodes, window_frames, batch_size)
     state, action, context = (
       ep[key].to(device) for key in ("full_state", "action", "sim_ctx")
     )
+    histories = _cov_histories(dynamics, ep, device)
     n = len(state)
     for start in range(0, n - 1, batch_size):
       stop = min(n - 1, start + batch_size)
       selection = slice(start, stop)
       mean, factor = dynamics.distribution_lie(
-        LieState.from_full(state[selection]), action[selection], context[selection]
+        LieState.from_full(state[selection]),
+        action[selection],
+        context[selection],
+        **({"history": histories[selection]} if histories is not None else {}),
       )
       residual = local_error(mean, LieState.from_full(state[start + 1 : stop + 1]))
       values = _white_statistics(residual, factor)
@@ -299,7 +303,15 @@ def _load_critic(saved, cfg, record, digest, device):
   return critic.eval().requires_grad_(False).to(device), gamma, value_cap
 
 
+def _cov_histories(dynamics, ep, device):
+  if not getattr(dynamics, "use_prio_history_for_cov", False):
+    return None
+  sensor = ep["sensor"][:, :93].to(device)
+  return torch.cat((sensor[:1].expand(4, -1), sensor)).unfold(0, 5, 1).transpose(-1, -2)
+
+
 def _posterior_stream(estimator, ep, device, external_std):
+  histories = _cov_histories(estimator.dynamics, ep, device)
   packets = recorded_packet_schedule(ep)
   prior = BeliefState(
     LieState.from_full(ep["prior_mean"][None].to(device)),
@@ -316,7 +328,10 @@ def _posterior_stream(estimator, ep, device, external_std):
     yield belief, diagnostic
     if t + 1 < len(ep["reward"]):
       prior = estimator.predict(
-        belief, ep["action"][t : t + 1].to(device), ep["sim_ctx"][t : t + 1].to(device)
+        belief,
+        ep["action"][t : t + 1].to(device),
+        ep["sim_ctx"][t : t + 1].to(device),
+        **({"history": histories[t : t + 1]} if histories is not None else {}),
       )
 
 

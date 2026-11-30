@@ -515,9 +515,12 @@ class LieBeliefFilter:
     action: torch.Tensor,
     context: torch.Tensor,
     *,
+    history=None,
     return_diagnostics: bool = False,
   ) -> BeliefState | tuple[BeliefState, PredictionDiagnostics]:
-    result, jacobian, process_factor = self._prediction(belief, action, context)
+    result, jacobian, process_factor = self._prediction(
+      belief, action, context, history=history
+    )
     self._validate_belief(result)
     if return_diagnostics:
       return result, PredictionDiagnostics(jacobian, process_factor @ process_factor.mT)
@@ -530,10 +533,11 @@ class LieBeliefFilter:
     context: torch.Tensor,
     measurement: torch.Tensor,
     *,
+    history=None,
     return_diagnostics: bool | Literal["summary"] = False,
   ) -> BeliefState | tuple[BeliefState, CorrectionDiagnostics | CorrectionSummary]:
     """Advance one frame, retaining the factor and its complete outer graph."""
-    predicted = self._prediction(belief, action, context)[0]
+    predicted = self._prediction(belief, action, context, history=history)[0]
     return self.correct(predicted, measurement, return_diagnostics=return_diagnostics)
 
   def _prediction(
@@ -542,6 +546,7 @@ class LieBeliefFilter:
     action: torch.Tensor,
     context: torch.Tensor,
     *,
+    history=None,
     belief_checked: bool = False,
     inputs_checked: bool = False,
   ) -> tuple[BeliefState, torch.Tensor, torch.Tensor]:
@@ -558,12 +563,23 @@ class LieBeliefFilter:
       and not bool(torch.isfinite(action).all() & torch.isfinite(context).all())
     ):
       raise ValueError("Action and context must be finite")
-    return self._prediction_kernel(belief.mean, belief.covariance_sqrt, action, context)
+    return self._prediction_kernel(
+      belief.mean, belief.covariance_sqrt, action, context, history=history
+    )
 
   def _prediction_kernel(
-    self, mean, covariance_sqrt, action, context, *, transition_jacobian_grad=True
+    self,
+    mean,
+    covariance_sqrt,
+    action,
+    context,
+    *,
+    history=None,
+    transition_jacobian_grad=True,
   ):
-    nominal, factor = self.dynamics.distribution_lie(mean, action, context)
+    nominal, factor = self.dynamics.distribution_lie(
+      mean, action, context, **({"history": history} if history is not None else {})
+    )
     # Keep the local derivative in epsilon even when F is constant in the outer loss.
     with torch.set_grad_enabled(transition_jacobian_grad and torch.is_grad_enabled()):
       jacobian = self.transition_jacobian(mean, action, context, nominal)
@@ -571,7 +587,15 @@ class LieBeliefFilter:
     return BeliefState(nominal, covariance_sqrt=lower), jacobian, factor
 
   def replay_step_kernel(
-    self, belief, action, context, measurement, std, *, transition_jacobian_grad=True
+    self,
+    belief,
+    action,
+    context,
+    measurement,
+    std,
+    *,
+    history=None,
+    transition_jacobian_grad=True,
   ):
     """One differentiable replay step on sealed inputs, without per-frame diagnostics."""
     predicted = self._prediction_kernel(
@@ -579,6 +603,7 @@ class LieBeliefFilter:
       belief.covariance_sqrt,
       action,
       context,
+      history=history,
       transition_jacobian_grad=transition_jacobian_grad,
     )[0]
     return self._correction_kernel(predicted, measurement, std)[0]
@@ -591,6 +616,7 @@ class LieBeliefFilter:
     context: torch.Tensor,
     measurement: torch.Tensor,
     *,
+    history=None,
     measurement_std: torch.Tensor,
     transition_jacobian_grad: bool = True,
   ) -> tuple[LieState, torch.Tensor, torch.Tensor]:
@@ -607,6 +633,7 @@ class LieBeliefFilter:
       covariance_sqrt,
       action,
       context,
+      history=history,
       transition_jacobian_grad=transition_jacobian_grad,
     )
     result, *_ = self._correction_kernel(predicted, measurement, measurement_std)

@@ -232,12 +232,18 @@ def imagine_step(
   invalid = rows_invalid(actions, aux, rep, joints, done, reward, sensor)
   belief = None
   if not env.estimator_input_config.unfiltered_policy:
+    history_args = (
+      {"history": state.history[..., :93]}
+      if getattr(env.dynamics, "use_prio_history_for_cov", False)
+      else {}
+    )
     mean, lower, filter_invalid = prepared.estimator.predict_correct_kernel(
       state.belief.mean,
       state.belief.covariance_sqrt,
       executed,
       prepared.context,
       sensor[..., :64],
+      **history_args,
       measurement_std=prepared.measurement_std,
       transition_jacobian_grad=transition_jacobian_grad,
     )

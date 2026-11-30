@@ -374,6 +374,11 @@ class BeliefModelTraining:
       or "heading_rate_sampling" in saved_runner
     ):
       runner.collection_observations.validate_state_dict(state.get("collection_rng"))
+    if saved_runner.get("process_noise") is not None:
+      saved_runner["process_noise"] = {
+        "use_prio_history_for_cov": False,
+        **saved_runner["process_noise"],
+      }
     saved_runner.setdefault("heading_rate_sampling", "uniform")
     saved_runner.setdefault("reward", asdict(TrackingRewardCfg(reward_version="v1")))
     if (saved_runner.get("estimator_inputs") or {}).get("policy_version") == "v8":

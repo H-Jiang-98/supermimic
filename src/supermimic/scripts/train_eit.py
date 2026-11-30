@@ -193,6 +193,9 @@ def main():
     help="Save Q[t|t] every S collection steps; resume uses saved stride",
   )
   parser.add_argument(
+    "--use-prio-history-for-cov", action=argparse.BooleanOptionalAction, default=None
+  )
+  parser.add_argument(
     "--store-compact-cov",
     action=argparse.BooleanOptionalAction,
     default=EITTrainingCfg.store_compact_cov,
@@ -399,6 +402,7 @@ def main():
       parser.error("--group differs from the resume checkpoint method")
     for name, saved_value in (
       ("policy_version", runner_cfg.estimator_inputs.policy_version),
+      ("use_prio_history_for_cov", runner_cfg.process_noise.use_prio_history_for_cov),
       ("xy_std", runner_cfg.xy_std),
       ("heading_std", runner_cfg.heading_std),
       ("heading_dropout_probability", runner_cfg.heading_dropout_probability),
@@ -451,7 +455,10 @@ def main():
       actor_hidden_dims=tuple(args.actor_hidden_dims),
       film_hidden_dims=tuple(args.film_hidden_dims),
       critic_hidden_dims=tuple(args.critic_hidden_dims),
-      process_noise=ProcessNoiseConfig(hidden_dims=tuple(args.cov_hidden_dims)),
+      process_noise=ProcessNoiseConfig(
+        hidden_dims=tuple(args.cov_hidden_dims),
+        use_prio_history_for_cov=bool(args.use_prio_history_for_cov),
+      ),
       filter_config=FilterConfig(
         jacobian_backend=args.jacobian_backend,
         jacobian_batch_chunk_size=args.jacobian_batch_chunk_size,
@@ -503,6 +510,8 @@ def main():
     noise_fingerprint = initialization_fingerprint(
       asdict(runner_cfg.estimator_inputs.measurement_noise)
     )[:12]
+    if runner_cfg.process_noise.use_prio_history_for_cov:
+      noise_fingerprint += "_prio_history"
     initialization = args.output.parent / (
       f"{initialization_version}_{critic_version}_"
       f"noise{noise_fingerprint}_seed{args.seed}{runner_cfg.initial_prior.initialization_suffix}.pt"

@@ -22,9 +22,16 @@ from supermimic.scripts.train_eit import (
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Inductor regression")
-@pytest.mark.parametrize("group", ["mean", "belief"])
-@pytest.mark.parametrize("backend", ["vmap", "increment"])
-def test_fixed_policy_rollout_compiled(group, backend, tmp_path):
+@pytest.mark.parametrize(
+  ("backend", "group", "history_cov"),
+  [
+    (backend, group, False)
+    for backend in ("vmap", "increment")
+    for group in ("mean", "belief")
+  ]
+  + [pytest.param("increment", "belief", True, id="history-cov")],
+)
+def test_fixed_policy_rollout_compiled(group, backend, history_cov, tmp_path):
   device = "cuda:0"
   torch.manual_seed(2027)
   motion = tmp_path / "stationary.npz"
@@ -38,7 +45,9 @@ def test_fixed_policy_rollout_compiled(group, backend, tmp_path):
   try:
     cfg = SuperMimicRunnerCfg.for_estimator_inputs(
       group,
-      process_noise=ProcessNoiseConfig(hidden_dims=(8,)),
+      process_noise=ProcessNoiseConfig(
+        hidden_dims=(8,), use_prio_history_for_cov=history_cov
+      ),
       filter_config=FilterConfig(jacobian_backend=backend),
       dynamics_hidden_dims=(16,),
       actor_hidden_dims=(16, 8),

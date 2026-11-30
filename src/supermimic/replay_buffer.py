@@ -568,12 +568,35 @@ class ReplayBuffer:
       train, valid = self._posterior_anchors(train), self._posterior_anchors(valid)
     return *starts[window_frames], train, valid
 
-  def model_windows(self, starts: torch.Tensor, window_frames: int) -> TensorDict:
+  def model_windows(
+    self, starts: torch.Tensor, window_frames: int, *, with_cov_history=False
+  ) -> TensorDict:
     """Gather model inputs using starts from the current sealed replay."""
     rows, slots = starts.unbind(-1)
     offsets = torch.arange(window_frames, device=self.device)
     storage = self._storage.select("state", "action", "sim_ctx")
-    return storage[rows[:, None], (slots[:, None] + offsets) % self.buffer_size]
+    index = rows[:, None], (slots[:, None] + offsets) % self.buffer_size
+    frames = storage[index]
+    if with_cov_history:
+      frames["cov_history"] = self._cov_history(
+        rows, slots, self._storage["actor_obs"][index]
+      )
+    return frames
+
+  def _cov_history(self, rows, slots, observations):
+    """Gather the oldest four prefix frames on-device, then view every 5-frame window."""
+    cache = self.posterior_cache
+    prefix = cache.history_length - 1
+    offsets = torch.arange(-prefix, 0, device=self.device)
+    time = self._storage["time_index"][rows, slots, None]
+    seq = cache.frame_sequences[slots, None] + torch.maximum(offsets, -time)
+    main = self._storage["actor_obs"][rows[:, None], seq % self.buffer_size]
+    boundary = cache.boundary["actor_obs"][rows[:, None], seq % prefix]
+    retained = seq >= self.insert_count - self.num_transitions
+    history = torch.cat(
+      (torch.where(retained[..., None], main, boundary), observations), 1
+    )
+    return history.unfold(1, cache.history_length, 1).transpose(-1, -2)
 
   def covariance_window_starts(self, episode_ids, horizon):
     """Consecutive windows on sealed replay, anchored at an actual cached posterior."""
@@ -598,7 +621,7 @@ class ReplayBuffer:
     return valid
 
   @torch.no_grad()
-  def covariance_windows(self, starts, horizon):
+  def covariance_windows(self, starts, horizon, *, with_cov_history=False):
     cache = self.posterior_cache
     if cache is None:
       raise ValueError("Covariance window fitting requires a posterior cache")
@@ -623,6 +646,8 @@ class ReplayBuffer:
       pslots,
       frames["actor_obs"][:, 0],
     )
+    if with_cov_history:
+      frames["cov_history"] = self._cov_history(rows, slots, frames["actor_obs"])
     return frames, belief.detach()
 
   def episode_prefix(self, episode: int, t: int) -> tuple[BeliefState, TensorDict]:

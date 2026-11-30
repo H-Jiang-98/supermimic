@@ -186,7 +186,7 @@ class NominalRuntime(ABC):
       torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
     return obs, truth
 
-  def update_filter(self, key, belief, action, context, measurement, std):
+  def update_filter(self, key, belief, action, context, measurement, std, history=None):
     estimator = self.filters[key]
     if action is None:
       result = estimator._correction_kernel(belief, measurement, std)[0]
@@ -215,6 +215,7 @@ class NominalRuntime(ABC):
         context,
         measurement,
         measurement_std=std,
+        **({"history": history} if history is not None else {}),
       )
       if started is not None:
         torch.cuda.synchronize(self.device)
@@ -319,6 +320,15 @@ class NominalRuntime(ABC):
       ).to(self.device)
       beliefs[key] = priors[key]
     history = previous = None
+
+    def filter_history(key, sl):
+      estimator = getattr(self, "filters", {}).get(key)
+      if history is not None and getattr(
+        getattr(estimator, "dynamics", None), "use_prio_history_for_cov", False
+      ):
+        return (history[sl, :, :93],)
+      return ()
+
     # Transfer short frame chunks. Completed trajectories become resumable
     # even when another slot in the same batch survives the entire clip.
     recorded = []
@@ -347,6 +357,7 @@ class NominalRuntime(ABC):
           self.context[sl],
           sensor[sl, :64],
           std,
+          *filter_history(key, sl),
         )
         pre_heading = result
         applied = torch.zeros_like(filter_bad) if key in root_history else None
@@ -497,7 +508,13 @@ class NominalRuntime(ABC):
       t = recorder.start + len(recorder.pending)
       sensor = obs["actor"][sl, :64] + noise[t, noise_ids[sl]]
       terminal, bad = self.update_filter(
-        "belief", beliefs["belief"], previous[sl], self.context[sl], sensor, std
+        "belief",
+        beliefs["belief"],
+        previous[sl],
+        self.context[sl],
+        sensor,
+        std,
+        *filter_history("belief", sl),
       )
       sample = posterior_sample(LieState.from_full(obs["full_state"][sl]), terminal)
       recorder.append(sample.masked_fill(bad[:, None], float("nan")))
@@ -515,7 +532,13 @@ class NominalRuntime(ABC):
         t = history_buffer.start + len(history_buffer.pending)
         sensor = obs["actor"][sl, :64] + noise[t, noise_ids[sl]]
         terminal, _ = self.update_filter(
-          key, beliefs[key], previous[sl], self.context[sl], sensor, std
+          key,
+          beliefs[key],
+          previous[sl],
+          self.context[sl],
+          sensor,
+          std,
+          *filter_history(key, sl),
         )
         zero = torch.zeros(len(sensor), device=self.device)
         history_buffer.append(

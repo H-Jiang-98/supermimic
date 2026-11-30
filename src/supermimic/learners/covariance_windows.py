@@ -54,6 +54,7 @@ def posterior_nll(
     heading_std = recorded_std(frames, slice(None), heading_std, action)
   skipped = action.new_zeros((), dtype=torch.long)
   scores = []
+  histories = frames.get("cov_history", None)
   for step in range(measurement.shape[1]):
     belief = estimator.replay_step_kernel(
       belief,
@@ -61,6 +62,7 @@ def posterior_nll(
       context[:, step],
       measurement[:, step],
       measurement_std,
+      **({"history": histories[:, step]} if histories is not None else {}),
       transition_jacobian_grad=transition_jacobian_grad,
     )
     rows = heading_rows.get((chunk, step))
@@ -104,10 +106,11 @@ def covariance_phase(learner, replay, starts, cfg, estimator, heading_std, *, tr
     if windowed
     else {}
   )
+  with_history = learner.dynamics.process_noise_config.use_prio_history_for_cov
   batches = (
-    replay.covariance_windows(chunk, horizon)
+    replay.covariance_windows(chunk, horizon, with_cov_history=with_history)
     if windowed
-    else (replay.model_windows(chunk, 2), None)
+    else (replay.model_windows(chunk, 2, with_cov_history=with_history), None)
     for chunk in selected.split(size)
   )
   metrics = _score_chunks(
@@ -166,6 +169,9 @@ def _score_chunks(
         batch["state"][:, 1:].flatten(0, 1),
         batch["action"][:, :-1].flatten(0, 1),
         batch["sim_ctx"][:, :-1].flatten(0, 1),
+        batch["cov_history"][:, :-1].flatten(0, 1)
+        if "cov_history" in batch.keys()
+        else None,
       )
     else:
       data = learner.residual_data(batch)
