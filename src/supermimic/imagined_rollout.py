@@ -215,6 +215,11 @@ def imagine_step(
   transition_jacobian_grad=True,
 ):
   """Advance one rollout frame using the chosen outer gradient through F."""
+  history_args = (
+    {"history": state.history[..., :93]}
+    if getattr(env.dynamics, "use_prio_history_for_cov", False)
+    else {}
+  )
   executed = env.limit_actions(actions)
   aux, rep, joints, done, reward = env._wm_step_kernel(
     state.rep,
@@ -224,6 +229,7 @@ def imagine_step(
     prepared.context,
     prepared.bodies_at(step),
     process_noise=process_noise,
+    **history_args,
   )
   sensor = env.representation.compute_actor_sensor(
     rep,
@@ -246,6 +252,7 @@ def imagine_step(
       executed,
       prepared.context,
       sensor[..., :64],
+      **history_args,
       measurement_std=prepared.measurement_std,
       transition_jacobian_grad=transition_jacobian_grad,
     )

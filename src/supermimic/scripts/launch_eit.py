@@ -75,7 +75,10 @@ def _training_args(settings: dict) -> list[str]:
     flag = "--" + name.replace("_", "-")
     if name in ("xy_std", "heading_std"):
       args.extend([flag, *map(str, noise_range(value, name))])
-    elif name == "store_compact_cov" or name in JACOBIAN_GRAD_OPTIONS:
+    elif (
+      name in ("store_compact_cov", "use_prio_history_for_cov")
+      or name in JACOBIAN_GRAD_OPTIONS
+    ):
       if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
       args.append(flag if value else "--no-" + name.replace("_", "-"))
@@ -276,7 +279,14 @@ def plan(config: dict, base: Path):
         if not init.is_file():
           raise ValueError(f"Missing paths.initialization_file for seed {seed}: {init}")
       else:
-        init = output / "init" / f"seed{seed}{prior.initialization_suffix}.pt"
+        history_suffix = (
+          "_prio_history" if training.get("use_prio_history_for_cov") else ""
+        )
+        init = (
+          output
+          / "init"
+          / f"seed{seed}{prior.initialization_suffix}{history_suffix}.pt"
+        )
       args = [*common, "--seed", str(seed), "--initialization", str(init)]
       if not init_template:
         seed_jobs.setdefault(seed, (gpu, args))

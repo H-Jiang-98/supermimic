@@ -146,6 +146,10 @@ def test_sparse_ring_retains_exact_histories_across_asynchronous_resets(
     # Deliberately duplicate and reverse requests.
     keys = torch.cat((keys.flip(0), keys[:1]))
     batch, _ = cache.read(replay, keys)
+    if history == 5:
+      starts = torch.stack((keys[:, 0] % 3, batch["insert_sequence"] % size), -1)
+      gathered = replay.model_windows(starts, 1, with_cov_history=True)
+      torch.testing.assert_close(gathered["cov_history"][:, 0], batch["sensor_window"])
     for i, key in enumerate(keys.tolist()):
       saved_seq, window = expected[tuple(key)]
       assert saved_seq >= seq + 1 - size

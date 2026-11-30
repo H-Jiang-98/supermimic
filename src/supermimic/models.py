@@ -64,8 +64,11 @@ class ProcessNoiseConfig:
   initial_std: tuple[float, ...] = (0.01, 0.001, 0.05, 0.05, 0.005, 0.05)
   diagonal_floor: float = 1e-6
   hidden_dims: tuple[int, ...] = (128, 64)
+  use_prio_history_for_cov: bool = False
 
   def __post_init__(self) -> None:
+    if type(self.use_prio_history_for_cov) is not bool:
+      raise ValueError("use_prio_history_for_cov must be a boolean")
     if not math.isfinite(self.diagonal_floor) or self.diagonal_floor <= 0:
       raise ValueError("Process-noise diagonal_floor must be finite and positive")
     if len(self.initial_std) != 6 or any(
@@ -113,6 +116,9 @@ class Dynamics(nn.Module):
     self.write_generation = 0
     self._readonly_depth = 0
     self._revision_versions = None
+    self.use_prio_history_for_cov = (
+      process_noise is not None and process_noise.use_prio_history_for_cov
+    )
     self.process_noise_config = process_noise
     # Bound methods avoid registering the representation (and its simulator
     # helpers) as a submodule. Deterministic legacy forward stays unchanged.
@@ -141,7 +147,9 @@ class Dynamics(nn.Module):
       if representation.num_joints != 29:
         raise ValueError("Stochastic dynamics requires a 70-dimensional tangent")
       self.noise_head = build_mlp(
-        self.num_rep_state + num_actions + sim_ctx_dim,
+        (5 * 93 if process_noise.use_prio_history_for_cov else self.num_rep_state)
+        + num_actions
+        + sim_ctx_dim,
         process_noise.hidden_dims,
         output_dim=2485,
       )
@@ -214,6 +222,15 @@ class Dynamics(nn.Module):
       raise ValueError("Lie dynamics requires GenCoord representation")
     return self._normalized_inputs(self._represent_lie(state), action, sim_ctx)
 
+  def covariance_inputs(self, inputs, history):
+    if self.use_prio_history_for_cov:
+      if history is None:
+        raise ValueError("Process covariance requires actor proprioceptive history")
+      return torch.cat(
+        (history[..., :93].flatten(-2), inputs[..., self.num_rep_state :]), -1
+      )
+    return inputs
+
   def noise_factor(self, inputs: torch.Tensor) -> torch.Tensor:
     if self.noise_head is None or self.process_noise_config is None:
       raise ValueError("distribution() requires an explicit ProcessNoiseConfig")
@@ -230,15 +247,15 @@ class Dynamics(nn.Module):
     return raw.tril(-1) * scale.unsqueeze(-1) + torch.diag_embed(scale)
 
   def distribution_lie(
-    self, state: LieState, action: torch.Tensor, sim_ctx: torch.Tensor
+    self, state: LieState, action: torch.Tensor, sim_ctx: torch.Tensor, history=None
   ) -> tuple[LieState, torch.Tensor]:
-    """Matrix mean and full right-local process factor, sharing model inputs."""
+    """Matrix mean and full right-local process factor for the current transition."""
     if self._represent_lie is None or self._apply_prediction_lie is None:
       raise ValueError("Lie dynamics requires GenCoord representation")
     inputs = self.lie_inputs(state, action, sim_ctx)
     return (
       self._apply_prediction_lie(state, self.mlp(inputs), self.dt),
-      self.noise_factor(inputs),
+      self.noise_factor(self.covariance_inputs(inputs, history)),
     )
 
   def sample_lie(
@@ -247,11 +264,12 @@ class Dynamics(nn.Module):
     action: torch.Tensor,
     sim_ctx: torch.Tensor,
     epsilon: torch.Tensor,
+    history=None,
   ) -> LieState:
     """Reparameterized matrix sample with caller-owned standard normal noise."""
     if epsilon.shape != (*state.position.shape[:-1], 70):
       raise ValueError("Process epsilon must match the batch shape and have 70 entries")
-    mean, lower = self.distribution_lie(state, action, sim_ctx)
+    mean, lower = self.distribution_lie(state, action, sim_ctx, history)
     return boxplus(mean, (lower @ epsilon.unsqueeze(-1)).squeeze(-1))
 
   def _normalized_inputs(
@@ -267,12 +285,13 @@ class Dynamics(nn.Module):
     action: torch.Tensor,
     aux_state: torch.Tensor,
     sim_ctx: torch.Tensor,
+    history=None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return deterministic mean and its full right-local Cholesky factor."""
     if self.noise_head is None or self.process_noise_config is None:
       raise ValueError("distribution() requires an explicit ProcessNoiseConfig")
     mean, factor = self.distribution_lie(
-      LieState.from_rep(aux_state, rep_state), action, sim_ctx
+      LieState.from_rep(aux_state, rep_state), action, sim_ctx, history
     )
     next_aux, next_rep = mean.to_rep()
     return next_aux, next_rep, factor
@@ -284,10 +303,11 @@ class Dynamics(nn.Module):
     aux_state: torch.Tensor,
     sim_ctx: torch.Tensor,
     epsilon: torch.Tensor,
+    history=None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reparameterized sample using caller-owned standard normal noise."""
     return self.sample_lie(
-      LieState.from_rep(aux_state, rep_state), action, sim_ctx, epsilon
+      LieState.from_rep(aux_state, rep_state), action, sim_ctx, epsilon, history
     ).to_rep()
 
   def _checkpoint_metadata(self) -> dict[str, Any]:
@@ -303,7 +323,13 @@ class Dynamics(nn.Module):
       "state_layout": STATE_LAYOUT_VERSION,
       "tangent_version": TANGENT_VERSION,
       "process_noise": (
-        asdict(self.process_noise_config) if self.process_noise_config else None
+        {
+          k: v
+          for k, v in asdict(self.process_noise_config).items()
+          if k != "use_prio_history_for_cov" or v
+        }
+        if self.process_noise_config
+        else None
       ),
       "dt": self.dt,
       "integration": {

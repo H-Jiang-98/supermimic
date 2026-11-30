@@ -221,6 +221,9 @@ class EITPolicyAdapter:
         )
       prepared = self.provider.prepare(
         reuse_committed=True,
+        history=self.history
+        if self.provider.estimator.dynamics.use_prio_history_for_cov
+        else None,
         measurement=self._sensor[:, :64],
         previous_action=self._sensor[:, 64:],
         reset_mask=self._reset_mask,

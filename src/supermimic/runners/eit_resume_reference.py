@@ -298,9 +298,14 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       length,
     ).select("state", "action", "sim_ctx")
     cfg = training.cfg
+    with_history = learner.dynamics.process_noise_config.use_prio_history_for_cov
     if cfg.lambda_nll is None:
       selected = replay.model_window_starts(train_ids, 2)[: learner.cov_cfg.batch_size]
-      fixed_cov = {"covariance_pairs": dict(replay.model_windows(selected, 2).items())}
+      fixed_cov = {
+        "covariance_pairs": dict(
+          replay.model_windows(selected, 2, with_cov_history=with_history).items()
+        )
+      }
     else:
       # Fix exactly one sweep update, with the same window/transition budget.
       if cfg.lambda_nll > 0:
@@ -320,11 +325,13 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       frame_chunks, means, factors = [], [], []
       for chunk in selected.split(width):
         if windowed:
-          batch, anchor = replay.covariance_windows(chunk, cfg.cov_horizon)
+          batch, anchor = replay.covariance_windows(
+            chunk, cfg.cov_horizon, with_cov_history=with_history
+          )
           means.append(_cpu(vars(anchor.mean)))
           factors.append(anchor.covariance_sqrt.cpu())
         else:
-          batch = replay.model_windows(chunk, 2)
+          batch = replay.model_windows(chunk, 2, with_cov_history=with_history)
         frame_chunks.append(batch.to("cpu"))
       key = "covariance_windows" if windowed else "covariance_pairs"
       fixed_cov = {key: dict(torch.cat(frame_chunks).items())}

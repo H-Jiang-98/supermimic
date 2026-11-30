@@ -9,7 +9,7 @@ from supermimic.models import Dynamics, ProcessNoiseConfig
 from supermimic.representations import GenCoordRepresentation
 
 
-def make_dynamics(*, stochastic=True, dtype=torch.float64):
+def make_dynamics(*, stochastic=True, dtype=torch.float64, history=False):
   representation = GenCoordRepresentation(29, torch.zeros(29, dtype=dtype))
   representation.dt = 0.02
   representation.substep_coeff = 0.6
@@ -20,7 +20,11 @@ def make_dynamics(*, stochastic=True, dtype=torch.float64):
     torch.full((29,), 0.5, dtype=dtype),
     torch.zeros(29, dtype=dtype),
     (16,),
-    process_noise=ProcessNoiseConfig(hidden_dims=(12,)) if stochastic else None,
+    process_noise=ProcessNoiseConfig(
+      hidden_dims=(12,), use_prio_history_for_cov=history
+    )
+    if stochastic
+    else None,
   ).to(dtype=dtype)
   model.eval()
   return model, representation
@@ -209,3 +213,21 @@ def test_model_version_detects_parameter_and_normalizer_updates_and_checkpoint_r
 def test_process_noise_configuration_rejects_invalid_scales(kwargs):
   with pytest.raises(ValueError):
     replace(ProcessNoiseConfig(), **kwargs)
+
+
+def test_cov_history_changes_only_process_factor():
+  model, rep = make_dynamics(history=True)
+  args = model_inputs(rep)
+  history = torch.randn(2, 5, 102, dtype=torch.float64)
+  with torch.no_grad():
+    model.noise_head[-1].weight.normal_(std=0.01)
+  a, b, factor = model.distribution(*args, history)
+  history[..., 93:] += 10
+  torch.testing.assert_close(model.distribution(*args, history)[2], factor)
+  history[:, 0, :93] += 1
+  aa, bb, other = model.distribution(*args, history)
+  torch.testing.assert_close(aa, a)
+  torch.testing.assert_close(bb, b)
+  assert not torch.equal(other, factor)
+  with pytest.raises(ValueError, match="requires actor"):
+    model.distribution(*args)

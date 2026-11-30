@@ -473,7 +473,14 @@ class WorldModelEnv(ABC):
         for position in positions:
           for k in range(next_step, position + 1):
             predicted = estimator.predict(
-              current, frames["action"][k - 1 : k], frames["sim_ctx"][k - 1 : k]
+              current,
+              frames["action"][k - 1 : k],
+              frames["sim_ctx"][k - 1 : k],
+              **(
+                {"history": sensors[(k - 1 + offsets).clamp_min(0)][None]}
+                if getattr(self.dynamics, "use_prio_history_for_cov", False)
+                else {}
+              ),
             )
             current = estimator.correct(predicted, sensors[k : k + 1, :64])
             if packets and packets[k]:
@@ -1112,6 +1119,7 @@ class WorldModelEnv(ABC):
             f"Retry must reuse the same differentiable {name} tensor or reset"
           )
     candidate = frame.provider.prepare(
+      history=self._cov_history(),
       measurement=pending["sensor"][..., :64],
       previous_action=pending["actions"],
       reset_mask=torch.zeros(self.num_envs, dtype=torch.bool, device=actions.device),
@@ -1337,6 +1345,11 @@ class WorldModelEnv(ABC):
       group=self.estimator_input_config.group,
     )
 
+  def _cov_history(self):
+    if getattr(self.dynamics, "use_prio_history_for_cov", False):
+      return self._sensor_history()[..., :93]
+    return None
+
   def _wm_step(
     self,
     rep_state: torch.Tensor,
@@ -1362,6 +1375,7 @@ class WorldModelEnv(ABC):
       last_action,
       sim_ctx,
       self._ref_body_state,
+      history=self._cov_history() if process_noise is not None else None,
       process_noise=process_noise,
     )
 
@@ -1375,6 +1389,7 @@ class WorldModelEnv(ABC):
     reference,
     *,
     process_noise,
+    history=None,
   ):
     """Shared transition/reward math with explicit reference and latent state."""
     if process_noise is None:
@@ -1383,7 +1398,12 @@ class WorldModelEnv(ABC):
       )
     else:
       next_aux_state, next_rep_state = self.dynamics.sample(
-        rep_state, action, aux_state, sim_ctx, process_noise
+        rep_state,
+        action,
+        aux_state,
+        sim_ctx,
+        process_noise,
+        **({"history": history} if history is not None else {}),
       )
     next_joint_state = self.representation.joint_state(next_rep_state)
     ref_body_pos_w, ref_body_quat_w, ref_body_lin_vel_w, ref_body_ang_vel_w = reference

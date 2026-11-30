@@ -1327,6 +1327,7 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
           raise ValueError("A live belief provider requires a keyed posterior")
         prepared = provider.prepare(
           reuse_committed=True,
+          history=self._v8_history if self._dynamics.use_prio_history_for_cov else None,
           collection_packet=self._v8_packet,
           measurement=sensor[..., :64],
           previous_action=sensor[..., 64:],

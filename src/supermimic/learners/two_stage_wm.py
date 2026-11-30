@@ -166,15 +166,18 @@ class TwoStageWorldModelLearner:
       pairs["state"][:, 1],
       pairs["action"][:, 0],
       pairs["sim_ctx"][:, 0],
+      pairs["cov_history"][:, 0] if "cov_history" in pairs.keys() else None,
     )
 
   @torch.no_grad()
-  def transition_data(self, state, next_state, action, context):
+  def transition_data(self, state, next_state, action, context, history=None):
     current, successor = LieState.from_full(state), LieState.from_full(next_state)
     predicted = self.dynamics.mean_lie(current, action, context)
     return TensorDict(
       {
-        "inputs": self.dynamics.lie_inputs(current, action, context),
+        "inputs": self.dynamics.covariance_inputs(
+          self.dynamics.lie_inputs(current, action, context), history
+        ),
         "residual": local_error(predicted, successor),
       },
       state.shape[:-1],
@@ -263,6 +266,11 @@ class TwoStageWorldModelLearner:
         device=starts.device,
         generator=self.generators[stream],
       )
+      if (
+        stream.startswith("cov_")
+        and self.dynamics.process_noise_config.use_prio_history_for_cov
+      ):
+        return replay.model_windows(starts[indices], frames, with_cov_history=True)
       return replay.model_windows(starts[indices], frames)
 
     if len(fresh_train):

@@ -31,6 +31,7 @@ class _FrameInputs(TypedDict, total=False):
   episode_id: torch.Tensor | None
   time_index: torch.Tensor | None
   reset_truth: LieState | Callable[[torch.Tensor], LieState] | None
+  history: torch.Tensor | None
   collection_packet: dict[str, torch.Tensor] | None
   heading: torch.Tensor | None
   heading_mask: torch.Tensor | None
@@ -285,6 +286,7 @@ class BeliefProvider:
     time_index: torch.Tensor | None = None,
     reset_truth: LieState | Callable[[torch.Tensor], LieState] | None = None,
     reuse_committed: bool = False,
+    history: torch.Tensor | None = None,
     collection_packet: dict[str, torch.Tensor] | None = None,
     heading: torch.Tensor | None = None,
     heading_mask: torch.Tensor | None = None,
@@ -480,6 +482,7 @@ class BeliefProvider:
           previous_action[ids],
           context[ids],
           measurement[ids],
+          **({"history": history[ids, :, :93]} if history is not None else {}),
           return_diagnostics="summary",
         )
         pieces.append((ids, corrected))

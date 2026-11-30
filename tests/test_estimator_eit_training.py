@@ -529,3 +529,14 @@ def test_policy_sampling_includes_model_validation_and_ignores_split():
     assert len(starts) == 128
   assert all(torch.equal(keys[0], sample) for sample in keys[1:])
   assert replay.model_window_starts([0], 3).shape[0] == 2
+
+
+def test_legacy_runner_defaults_to_state_conditioned_covariance():
+  from supermimic.runners.run_config import load_runner_cfg
+
+  source = training()
+  saved = source.state_dict()
+  del saved["runner_config"]["process_noise"]["use_prio_history_for_cov"]
+  cfg = load_runner_cfg({"runner_cfg": saved["runner_config"]})
+  assert not cfg.process_noise.use_prio_history_for_cov
+  training().load_state_dict(saved)

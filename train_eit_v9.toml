@@ -30,6 +30,7 @@ log_interval = 10
 save_interval = 1000
 posterior_save_stride = 1
 store_compact_cov = true
+use_prio_history_for_cov = false # 开启后 Q 使用 actor 最近 5 帧的本体测量与上一动作，加上当前动作和 sim_ctx。
 
 mean_lr = 2e-4
 mean_updates = 10
