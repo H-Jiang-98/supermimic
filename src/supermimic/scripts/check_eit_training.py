@@ -59,7 +59,7 @@ def parse_args(argv=None):
   )
   parser.add_argument("--full-width", action="store_true")
   parser.add_argument("--policy-horizon", "--horizon", type=int, default=4)
-  parser.add_argument("--samples", type=int, default=2)
+  parser.add_argument("--samples", type=int, choices=(1,), default=1)
   parser.add_argument("--max-iterations", type=int, default=12)
   parser.add_argument("--posterior-save-stride", type=int, default=1)
   parser.add_argument("--output", type=Path)
@@ -117,7 +117,6 @@ def main():
           ),
           BeliefPolicyLearnerCfg(
             batch_size=4,
-            num_samples=args.samples,
             horizon=args.policy_horizon,
             microbatch_size=2,
             noise=0.0,

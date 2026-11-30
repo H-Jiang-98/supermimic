@@ -51,9 +51,7 @@ def compare(policy, starts, noises):
 
     policy._encode, policy._decode = trace_encode, trace_decode
     try:
-      result = policy._rollout_result(
-        starts, *(n.squeeze(2) for n in noises), policy.cfg.horizon
-      )
+      result = policy._rollout_result(starts, *noises, policy.cfg.horizon)
       gradients = torch.autograd.grad(-result.returns.mean(), tuple(actor.parameters()))
       trace = dict(
         latent=torch.cat(latents),

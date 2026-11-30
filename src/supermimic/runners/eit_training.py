@@ -1,4 +1,4 @@
-"""Two-stage world model fitting and stochastic value-gradient policy training.
+"""Two-stage world model fitting and mean-rollout policy-gradient policy training.
 
 Step checkpoints reuse common weight files and the model loop's atomic state
 writer. Optimizer continuation is exact for fixed raw inputs/noises; simulator
@@ -481,7 +481,7 @@ class EITTraining(BeliefModelTraining):
       )
       * self.policy.cfg.num_batches,
       "policy_n": self.policy.cfg.batch_size,
-      "policy_k": self.policy.cfg.num_samples,
+      "policy_k": 1,
       "policy_h": self.policy.cfg.horizon,
       "policy_microbatch": self.policy.cfg.microbatch_size,
     }

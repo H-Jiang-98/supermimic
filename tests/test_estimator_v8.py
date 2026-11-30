@@ -390,11 +390,11 @@ def test_v8_rollout_has_no_host_reads_and_batches_motion_encoder(group):
   policy.wm_env.dynamics.requires_grad_(False)
   policy.critic.requires_grad_(False)
   starts = policy.sample_starts()
-  noises = tuple(n[:, :, 0] for n in policy.draw_noises(starts))
+  noises = policy.draw_noises(starts)
   prepared = prepare_rollout(policy.wm_env, starts, policy.cfg.horizon, *noises)
   # Do all boundary checks before entering the measured tensor-only loop.
   with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
-    result = policy._rollout_kernel(prepared, *noises[:2], policy.cfg.horizon)
+    result = policy._rollout_kernel(prepared, noises[0], policy.cfg.horizon)
     (-result.returns.mean()).backward()
   keys = {event.key for event in prof.key_averages()}
   assert (
@@ -408,11 +408,11 @@ def test_v8_rollout_has_no_host_reads_and_batches_motion_encoder(group):
   )
   assert not result.invalid.any()
   with patch.object(policy, "_encode", wraps=policy._encode) as encode:
-    batched = policy._rollout_kernel(prepared, *noises[:2], policy.cfg.horizon)
+    batched = policy._rollout_kernel(prepared, noises[0], policy.cfg.horizon)
     assert encode.call_count == 1
   policy.cfg = replace(policy.cfg, batch_motion_encoder=False)
   with patch.object(policy, "_encode", wraps=policy._encode) as encode:
-    stepwise = policy._rollout_kernel(prepared, *noises[:2], policy.cfg.horizon)
+    stepwise = policy._rollout_kernel(prepared, noises[0], policy.cfg.horizon)
     assert encode.call_count == policy.cfg.horizon
   torch.testing.assert_close(batched.returns, stepwise.returns)
   parameters = tuple(policy.actor.parameters())
@@ -432,7 +432,7 @@ def test_v8_filter_and_film_gradients_and_actor_permissions():
   with torch.no_grad():
     policy.actor.film[-1].weight.normal_(std=0.02)
   starts = policy.sample_starts()
-  noises = tuple(n[:, :, 0] for n in policy.draw_noises(starts))
+  noises = policy.draw_noises(starts)
   prepared = prepare_rollout(policy.wm_env, starts, policy.cfg.horizon, *noises)
   lower = prepared.state.belief.covariance_sqrt.requires_grad_()
   position = prepared.state.belief.mean.position.requires_grad_()

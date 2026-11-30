@@ -231,7 +231,11 @@ def main():
     help="Replay starts per actor update, sampled with replacement",
   )
   parser.add_argument(
-    "--samples", type=int, default=1, help="Independent noise rollouts per start"
+    "--samples",
+    type=int,
+    choices=(1,),
+    default=1,
+    help="Legacy option (one rollout per start)",
   )
   parser.add_argument(
     "--policy-microbatch-size",
@@ -408,7 +412,7 @@ def main():
       if requested is not None and requested != saved_value:
         parser.error(f"--{name.replace('_', '-')} differs from the resume checkpoint")
     loop_cfg = EITTrainingCfg(**saved_loop_config(saved))
-    policy_cfg = BeliefPolicyLearnerCfg(**saved["policy_config"])
+    policy_cfg = BeliefPolicyLearnerCfg.from_checkpoint(saved["policy_config"])
     num_envs = saved["num_envs"]
     if saved.get("training_seed") is not None:
       env_cfg.seed = saved["training_seed"]
@@ -476,7 +480,6 @@ def main():
     )
     policy_cfg = BeliefPolicyLearnerCfg(
       batch_size=args.policy_batch_size,
-      num_samples=args.samples,
       microbatch_size=args.policy_microbatch_size,
       horizon=args.policy_horizon,
       batch_motion_encoder=not args.stepwise_motion_encoder,

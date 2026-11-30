@@ -1,7 +1,7 @@
 """Small real-MuJoCo and stochastic-imagination step-2 acceptance run.
 
 Run with OMP_NUM_THREADS=1 and a writable MPLCONFIGDIR. The generated stationary
-clip exercises collection, retained training segments and stochastic imagination.
+clip exercises collection, retained training segments and mean-state imagination.
 """
 
 from __future__ import annotations
@@ -118,7 +118,6 @@ def main():
         action = runner.policy_learner.actor(obs)
         obs, reward, _, _ = runner.wm_env.step(
           action,
-          process_noise=torch.randn(2, 70, device=args.device),
           measurement_noise=torch.randn(2, 64, device=args.device),
         )
         rewards.append(reward)

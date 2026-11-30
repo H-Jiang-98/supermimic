@@ -41,20 +41,24 @@ def _gradient_summary(reward, bootstrap):
 
 
 @torch.enable_grad()
-def actor_objective_gradients(learner, starts, process_noise, measurement_noise):
+def actor_objective_gradients(learner, starts, measurement_noise, gt_noise=None):
   """Report gradients of the mean positive return, before clipping or optimization.
 
   Uses the learner's actual rollout, fixed horizon, soft survival, value cap,
-  sample replication and microbatch schedule. Both components come from the same
+  and microbatch schedule. Both components come from the same
   graph. No optimizer, generator, parameter gradient, or normalizer is updated.
   The caller's transient imagined rollout is cleared on exit.
   """
-  learner._validate_noises(starts, process_noise, measurement_noise)
+  learner._validate_noises(starts, measurement_noise)
   cfg, env = learner.cfg, learner.wm_env
   n_starts = len(starts)
-  starts = starts.repeat_interleave(cfg.num_samples)
-  process = process_noise.detach().flatten(1, 2)
-  measurement = measurement_noise.detach().flatten(1, 2)
+  measurement = measurement_noise.detach()
+  if learner._noisy_gt and gt_noise is None:
+    gt_noise = learner.draw_gt_noise(
+      (cfg.horizon, n_starts), generator=learner.generators["gt"].clone_state()
+    )
+  if gt_noise is not None and gt_noise.shape != (*measurement.shape[:-1], 9):
+    raise ValueError("Invalid diagnostic GT noise shape")
   modules = (learner.actor, learner.critic, env.dynamics, env.representation)
   parameters = tuple(learner.actor.parameters())
   if not parameters:
@@ -84,9 +88,9 @@ def actor_objective_gradients(learner, starts, process_noise, measurement_noise)
         selected = slice(offset, offset + cfg.microbatch_size)
         returns, _, _, components = learner._rollout(
           starts.index(selected),
-          process[:, selected],
           measurement[:, selected],
           cfg.horizon,
+          gt_noise=gt_noise[:, selected] if gt_noise is not None else None,
           return_components=True,
         )
         if not torch.isfinite(returns).all():
@@ -120,7 +124,7 @@ def actor_objective_gradients(learner, starts, process_noise, measurement_noise)
     "objective": "mean_positive_discounted_soft_survival_return",
     "gradient_scope": "all_actor_parameters_before_clipping",
     "starts": n_starts,
-    "samples_per_start": cfg.num_samples,
+    "samples_per_start": 1,
     "horizon": cfg.horizon,
     "microbatch_size": cfg.microbatch_size,
     "effective_imagined_steps": len(starts) * cfg.horizon,
@@ -129,7 +133,6 @@ def actor_objective_gradients(learner, starts, process_noise, measurement_noise)
     "reward_return": totals[0],
     "bootstrap_return": totals[1],
     "total_return": sum(totals),
-    "process_noise_sha256": _tensor_digest(process_noise),
     "measurement_noise_sha256": _tensor_digest(measurement_noise),
     **_gradient_summary(*gradients),
   }

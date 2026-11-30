@@ -39,7 +39,6 @@ def graph_policy(tmp_path):
     return_training=False,
     integrated=False,
     residual_actor=False,
-    samples=2,
     policy_version="v9",
     film_hidden_dims=(128, 64),
   ):
@@ -83,7 +82,6 @@ def graph_policy(tmp_path):
       ),
       policy_cfg=BeliefPolicyLearnerCfg(
         batch_size=2,
-        num_samples=samples,
         microbatch_size=2,
         horizon=2,
         critic_epochs=1,
@@ -196,7 +194,7 @@ def test_graph_updates_match_eager_and_stop_python_rollout(
         learner.actor.obs_normalizer._mean.add_(0.0001)
         next(learner.critic.parameters()).add_(0.00001)
   assert policy._policy_update.call_count == 4  # Three whole updates plus capture.
-  assert policy._rollout_kernel.call_count == 8  # Two microbatches per Python call.
+  assert policy._rollout_kernel.call_count == 4  # One microbatch per Python call.
   assert [call.call_count for call in optimizer_calls] == [4, 4, 8, 8]
   assert policy._policy_graph.replay_calls == 3
   assert policy.actor_steps == 6 and policy.critic_steps == 12
@@ -233,7 +231,7 @@ def test_compiled_graph_restore_and_tail_fallback(graph_policy):
     reference.update_from(starts, *noises)
   assert_policy_close(policy, reference)
   assert policy._policy_graph.captures == 1
-  # Expanded N=4 has a tail for M=3: release the graph and use the original path.
+  # Two starts give a partial microbatch for M=3: release the graph and use the original path.
   policy.cfg = reference.cfg = replace(policy.cfg, microbatch_size=3)
   noises = policy.draw_noises(starts)
   reference.draw_noises(starts)
@@ -296,7 +294,7 @@ def test_replay_failure_boundaries_and_cache_cleanup(graph_policy, failure):
     starts = replace(starts, insert_count=starts.insert_count - 1)
   noises = policy.draw_noises(starts)
   if failure == "noise":
-    noises[1].fill_(float("nan"))
+    noises[0].fill_(float("nan"))
   before = deepcopy(
     (policy.actor.state_dict(), policy.critic.state_dict(), policy.state_dict())
   )
@@ -357,23 +355,21 @@ def test_collection_and_normalization_between_updates_reuse_graph(graph_policy):
 
 
 @pytest.mark.parametrize(
-  "samples,microbatch,critic_microbatch,minibatches",
-  [(1, 2, None, 4), (2, 2, 3, 2), (1, 2, 1, 20)],
+  "microbatch,critic_microbatch,minibatches",
+  [(2, None, 4), (1, 3, 2), (2, 1, 20)],
 )
 def test_single_graph_batch_layouts(
-  graph_policy, samples, microbatch, critic_microbatch, minibatches
+  graph_policy, microbatch, critic_microbatch, minibatches
 ):
   policy, starts = graph_policy()
   policy.cfg = replace(
     policy.cfg,
-    num_samples=samples,
     microbatch_size=microbatch,
     critic_microbatch_size=critic_microbatch,
     critic_minibatches=minibatches,
     critic_epochs=2,
   )
   reference = reference_for(policy)
-  process_rng = policy.generators["process"].get_state().clone()
   for _ in range(5):
     noise = policy.draw_noises(starts)
     torch.testing.assert_close(noise, reference.draw_noises(starts))
@@ -382,8 +378,6 @@ def test_single_graph_batch_layouts(
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-3, equal_nan=True)
     assert_policy_close(policy, reference)
   assert policy._policy_graph.captures == 1 and policy._policy_graph.replay_calls == 2
-  if samples == 1:
-    assert torch.equal(policy.generators["process"].get_state(), process_rng)
 
 
 def test_optimizer_learning_rates_are_live_or_recaptured(graph_policy):
@@ -429,12 +423,11 @@ def test_online_model_policy_graph_save_and_resume(
     policy_version=policy_version,
     compiled=policy_version == "v8",
     residual_actor=policy_version == "v8",
-    samples=1 if policy_version == "v8" else 2,
   )
   model_before = deepcopy(training.runner._dynamics.state_dict())
   estimator = training.runner.posterior_provider.estimator
   with patch.object(
-    estimator, "correct_heading", wraps=estimator.correct_heading
+    estimator, "correct_heading_kernel", wraps=estimator.correct_heading_kernel
   ) as heading:
     for _ in range(11):
       training.run_step()
@@ -492,10 +485,10 @@ def test_baseline_replay_posterior_independence(graph_policy):
 
     with patch.object(policy, "_decode", record):
       result = policy._rollout_result(
-        batch.repeat_interleave(policy.cfg.num_samples),
-        *(noise.flatten(1, 2) for noise in noises[:2]),
+        batch,
+        noises[0],
         policy.cfg.horizon,
-        noises[2].flatten(1, 2),
+        noises[1],
       )
     assert not result.invalid.any()
     gradients = torch.autograd.grad(
@@ -525,8 +518,8 @@ def test_baseline_replay_posterior_independence(graph_policy):
 def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy):
   policy, starts = graph_policy("gt")
   env = policy.wm_env
-  process, measurement, gt_noise = (n[:, :, 0] for n in policy.draw_noises(starts))
-  prepared = prepare_rollout(env, starts, 2, process, measurement, gt_noise)
+  measurement, gt_noise = policy.draw_noises(starts)
+  prepared = prepare_rollout(env, starts, 2, measurement, gt_noise)
   provider = env.posterior_provider
   generation = provider.generation
   for attached in (True, False):
@@ -539,9 +532,8 @@ def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy):
         torch.testing.assert_close(obs[key], expected[key])
       if t < 2:
         action = policy.actor(obs)
-        noise = None if t == 0 else process[t]
         state, reward, done, _ = imagine_step(
-          env, prepared, state, action, noise, measurement[t], t
+          env, prepared, state, action, measurement[t], t
         )
         with (
           patch("torch.randn_like", return_value=gt_noise[t]),
@@ -550,7 +542,7 @@ def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy):
           ) as prof,
         ):
           obs, actual_reward, actual_done, _ = env.step(
-            action, process_noise=noise, measurement_noise=measurement[t]
+            action, measurement_noise=measurement[t]
           )
         ops = {event.key for event in prof.key_averages()}
         assert not {"aten::item", "aten::_local_scalar_dense", "aten::equal"} & ops
@@ -559,11 +551,9 @@ def test_baseline_prepared_reset_and_step_match_tensor_rollout(graph_policy):
     assert provider.generation == generation
 
 
-@pytest.mark.parametrize("residual,samples", [(True, 1), (False, 2)])
-def test_compiled_baseline_graph_matches_eager(graph_policy, residual, samples):
-  policy, starts = graph_policy(
-    "gt", compiled=True, residual_actor=residual, samples=samples
-  )
+@pytest.mark.parametrize("residual", [True, False])
+def test_compiled_baseline_graph_matches_eager(graph_policy, residual):
+  policy, starts = graph_policy("gt", compiled=True, residual_actor=residual)
   policy.wm_env.posterior_provider = None
   reference = reference_for(policy, compiled=True)
   for _ in range(5):
@@ -616,4 +606,4 @@ def test_v8_complete_graph_update_matches_uncaptured(
     starts.batch["sensor_window"][:, :, 93:].add_(0.001)
   assert policy._policy_graph.captures == 1
   assert policy._policy_graph.replay_calls == 3
-  assert policy._rollout_kernel.call_count == 8
+  assert policy._rollout_kernel.call_count == 4

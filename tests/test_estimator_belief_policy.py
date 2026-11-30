@@ -1,4 +1,4 @@
-"""SVG gradients, termination indexing, global accumulation and atomic restore."""
+"""Mean-rollout gradients, termination indexing, global accumulation and atomic restore."""
 
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -22,9 +22,6 @@ class Start:
 
   def index(self, selected):
     return Start(self.x[selected])
-
-  def repeat_interleave(self, repeats):
-    return Start(self.x.repeat_interleave(repeats, 0))
 
 
 class Dynamics(nn.Linear):
@@ -67,13 +64,9 @@ class Env:
   def limit_actions(self, actions):
     return actions.clamp(-5, 5)
 
-  def step(self, actions, *, process_noise, measurement_noise):
+  def step(self, actions, *, measurement_noise):
     actions = self.limit_actions(actions)
-    self.state = (
-      self.state
-      + self.dynamics(actions)
-      + (0.1 + 0.01 * actions.square()) * process_noise[:, :1]
-    )
+    self.state = self.state + self.dynamics(actions)
     prediction = self.mean + 0.7 * actions
     variance = 0.9 * self.covariance + 0.03 + 0.005 * actions.square()
     measurement = self.state + 0.05 * measurement_noise[:, :1]
@@ -100,9 +93,7 @@ def setup(microbatch=2):
   actor = Actor().double()
   critic = nn.Linear(4, 1).double()
   env = Env()
-  cfg = BeliefPolicyLearnerCfg(
-    batch_size=3, num_samples=2, microbatch_size=microbatch, horizon=3
-  )
+  cfg = BeliefPolicyLearnerCfg(batch_size=3, microbatch_size=microbatch, horizon=3)
   learner = BeliefActorCriticPolicyLearner(actor, critic, env, cfg)
   starts = Start(torch.tensor([[0.1], [0.2], [0.3]], dtype=torch.float64))
   noises = learner.draw_noises(starts)
@@ -114,7 +105,6 @@ def setup(microbatch=2):
   [
     ("gamma", 1.0),
     ("lam", -1.0),
-    ("num_samples", 0),
     ("noise", float("nan")),
     ("microbatch_size", True),
   ],
@@ -124,8 +114,20 @@ def test_configuration_rejects_invalid_values(field, value):
     BeliefPolicyLearnerCfg(**{field: value})
 
 
+def test_removed_sample_count_cannot_shift_positional_training_budgets():
+  with pytest.raises(TypeError):
+    BeliefPolicyLearnerCfg(2048, 1, 64, 32)
+  cfg = BeliefPolicyLearnerCfg(2048, microbatch_size=64, horizon=32)
+  assert (cfg.batch_size, cfg.microbatch_size, cfg.horizon, cfg.num_batches) == (
+    2048,
+    64,
+    32,
+    1,
+  )
+
+
 def test_microbatch_accumulation_matches_full_gradients_and_updates():
-  small, starts, noises = setup(4)
+  small, starts, noises = setup(2)
   full, _, _ = setup(12)
   model_before = deepcopy(small.wm_env.dynamics.state_dict())
   stats_small = small.update_from(starts, *noises)
@@ -138,8 +140,8 @@ def test_microbatch_accumulation_matches_full_gradients_and_updates():
     for a, b in zip(module_a.parameters(), module_b.parameters(), strict=True):
       torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
       torch.testing.assert_close(a.grad, b.grad, rtol=1e-10, atol=1e-12)
-  assert small.wm_env.steps_taken == 2 * 3 * 3
-  assert stats_small["Policy/valid_steps"] == 18
+  assert small.wm_env.steps_taken == 3 * 3
+  assert stats_small["Policy/valid_steps"] == 9
   assert small.wm_env.state is None
   assert small.actor_steps == 1 and small.critic_steps == 20
   for key, before in model_before.items():
@@ -190,7 +192,7 @@ def test_actor_endpoint_and_gae_match_fixed_horizon_reference(
 
   env.step = step
   returns, (_, targets), metrics = learner._rollout(
-    starts.index(slice(0, 1)), *(noise[:, 0, :1] for noise in noises), horizon
+    starts.index(slice(0, 1)), *(noise[:, :1] for noise in noises), horizon
   )
   torch.testing.assert_close(targets[:, 0], targets.new_tensor(expected_targets))
   assert returns.item() == pytest.approx(expected_return)
@@ -206,11 +208,11 @@ def test_actor_endpoint_and_gae_match_fixed_horizon_reference(
 def test_fixed_noise_actor_gradient_includes_filter_bootstrap_and_survival():
   learner, starts, noises = setup()
   starts = starts.index(torch.tensor([2]))
-  process, measurement = (noise[:, 2, :1] for noise in noises)
+  measurement = noises[0][:, 2:3]
   learner.critic.requires_grad_(False)
   learner.wm_env.dynamics.requires_grad_(False)
   parameter = learner.actor.linear.weight
-  returns, _, _ = learner._rollout(starts, process, measurement, 3)
+  returns, _, _ = learner._rollout(starts, measurement, 3)
   gradient = torch.autograd.grad(returns.sum(), parameter)[0]
   direction = torch.tensor([[0.4, -0.7]], dtype=torch.float64)
   original = parameter.detach().clone()
@@ -219,7 +221,7 @@ def test_fixed_noise_actor_gradient_includes_filter_bootstrap_and_survival():
   for sign in (1, -1):
     with torch.no_grad():
       parameter.copy_(original + sign * epsilon * direction)
-    value, _, _ = learner._rollout(starts, process, measurement, 3)
+    value, _, _ = learner._rollout(starts, measurement, 3)
     values.append(value.detach().sum())
   with torch.no_grad():
     parameter.copy_(original)
@@ -306,8 +308,8 @@ def test_restore_preflight_is_atomic(malformation):
 def test_invalid_noise_rejected_before_any_optimizer_change():
   learner, starts, noises = setup()
   original = deepcopy(learner.actor.state_dict())
-  noises[0][0, 0, 0, 0] = float("nan")
-  with pytest.raises(ValueError, match="process noise"):
+  noises[0][0, 0, 0] = float("nan")
+  with pytest.raises(ValueError, match="measurement noise"):
     learner.update_from(starts, *noises)
   assert learner.steps == 0
   for name, value in original.items():
@@ -328,7 +330,7 @@ def real_setup(group="belief"):
     critic,
     env,
     BeliefPolicyLearnerCfg(
-      batch_size=3, num_samples=2, horizon=2, microbatch_size=2, value_clipping=False
+      batch_size=3, horizon=2, microbatch_size=2, value_clipping=False
     ),
   )
   return learner
@@ -376,9 +378,9 @@ def test_real_covariance_film_and_bootstrap_fixed_noise_directional_derivative()
     # Bootstrap must exercise its input derivative, beyond zero output init.
     list(learner.critic.parameters())[-2].normal_(std=0.01)
   starts = env.prepare_policy_starts(torch.tensor([0]), torch.tensor([0]))
-  process, measurement = (noise[:, :, 0] for noise in learner.draw_noises(starts))
+  (measurement,) = learner.draw_noises(starts)
   parameter = learner.actor.decoder[-1].bias
-  returns, _, _ = learner._rollout(starts, process, measurement, 2)
+  returns, _, _ = learner._rollout(starts, measurement, 2)
   derivative = torch.autograd.grad(returns.sum(), parameter)[0]
   original = parameter.detach().clone()
   direction = torch.randn_like(parameter)
@@ -388,7 +390,7 @@ def test_real_covariance_film_and_bootstrap_fixed_noise_directional_derivative()
   for sign in (1, -1):
     with torch.no_grad():
       parameter.copy_(original + sign * epsilon * direction)
-    value, _, _ = learner._rollout(starts, process, measurement, 2)
+    value, _, _ = learner._rollout(starts, measurement, 2)
     values.append(value.detach().sum())
   with torch.no_grad():
     parameter.copy_(original)
@@ -422,7 +424,7 @@ def test_critic_uses_raw_values_for_gae_and_only_clips_final_targets():
 
   learner.wm_env.step = step
   start = starts.index(torch.tensor([2]))
-  _, data, _ = learner._rollout(start, noises[0][:, 2, :1], noises[1][:, 2, :1], 2)
+  _, data, _ = learner._rollout(start, noises[0][:, 2:3], 2)
   expected = (
     torch.stack(rewards) + learner.cfg.gamma * torch.stack(continuations) * 100
   ).clamp(max=1)
@@ -447,7 +449,7 @@ def test_critic_microbatch_is_independent_and_preserves_logical_updates(microbat
   with split.critic.register_forward_pre_hook(record_scoring_batch):
     full_metrics = full.update_from(starts, *noises)
     split_metrics = split.update_from(starts, *noises)
-  assert sum(scored_sizes) == 18 and max(scored_sizes) <= microbatch
+  assert sum(scored_sizes) == 9 and max(scored_sizes) <= microbatch
   torch.testing.assert_close(
     split_metrics["Policy/explained_variance"],
     full_metrics["Policy/explained_variance"],
@@ -472,7 +474,7 @@ def test_muon_and_adam_policy_state_restore_and_clipping():
     actor,
     critic,
     Env(),
-    BeliefPolicyLearnerCfg(batch_size=3, num_samples=2, microbatch_size=1, horizon=3),
+    BeliefPolicyLearnerCfg(batch_size=3, microbatch_size=1, horizon=3),
   )
   _, starts, noises = setup()
   assert isinstance(learner.actor_optimizers[1], torch.optim.Muon)
@@ -496,29 +498,15 @@ def test_muon_and_adam_policy_state_restore_and_clipping():
   assert learner.actor_steps == 2 and learner.critic_steps == 40
 
 
-@pytest.mark.parametrize("num_samples", [1, 2])
-def test_process_rng_is_only_used_for_multiple_samples(num_samples):
+def test_legacy_single_path_checkpoint_restores_rng_and_rejects_multiple_paths():
   learner, starts, _ = setup()
-  learner.cfg = replace(learner.cfg, num_samples=num_samples)
-  process_before = learner.generators["process"].get_state().clone()
-  measurement_before = learner.generators["measurement"].get_state().clone()
-  process, measurement = learner.draw_noises(starts)
-  assert process.shape == (3, 3, num_samples, 70)
-  assert measurement.shape == (3, 3, num_samples, 64)
-  assert torch.equal(process_before, learner.generators["process"].get_state()) == (
-    num_samples == 1
-  )
-  assert bool(process.count_nonzero()) == (num_samples > 1)
-  assert not torch.equal(
-    measurement_before, learner.generators["measurement"].get_state()
-  )
-
-
-def test_single_sample_custom_rollout_ignores_supplied_process_noise():
-  learner, starts, _ = setup()
-  learner.cfg = replace(learner.cfg, num_samples=1)
-  process, measurement = (x.flatten(1, 2) for x in learner.draw_noises(starts))
-  expected = learner._rollout_result(starts, process, measurement, 3)
-  actual = learner._rollout_result(starts, torch.ones_like(process), measurement, 3)
-  torch.testing.assert_close(actual.returns, expected.returns)
-  torch.testing.assert_close(actual.critic_data, expected.critic_data)
+  state = learner.state_dict()
+  state["config"]["num_samples"] = 1
+  state["rng"]["process"] = torch.Generator().get_state()
+  expected = learner.draw_noises(starts)
+  learner.load_state_dict(state)
+  assert "process" not in learner.generators
+  torch.testing.assert_close(learner.draw_noises(starts), expected, rtol=0, atol=0)
+  state["config"]["num_samples"] = 2
+  with pytest.raises(ValueError, match="samples=1"):
+    learner.load_state_dict(state)

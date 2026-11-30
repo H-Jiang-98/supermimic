@@ -143,15 +143,6 @@ class BeliefRolloutStart:
       else None,
     )
 
-  def repeat_interleave(self, repeats: int):
-    if type(repeats) is not int or repeats < 1:
-      raise ValueError("Rollout repeats must be positive")
-    return self.index(
-      torch.arange(len(self), device=self.motion_times.device).repeat_interleave(
-        repeats
-      )
-    )
-
 
 class WorldModelEnv(ABC):
   """Differentiable world model env for motion tracking.
@@ -299,12 +290,11 @@ class WorldModelEnv(ABC):
     actions: torch.Tensor,
     *,
     posterior: PosteriorInput | None = None,
-    process_noise: torch.Tensor | None = None,
     measurement_noise: torch.Tensor | None = None,
   ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict[str, object]]:
     if self.unfiltered_policy and self._belief_frame is None:
       return self._step_estimator_inputs(
-        actions, None, process_noise=process_noise, measurement_noise=measurement_noise
+        actions, None, measurement_noise=measurement_noise
       )
     self._check_belief_frame()
     if isinstance(self.posterior_provider, BeliefProvider):
@@ -312,8 +302,8 @@ class WorldModelEnv(ABC):
         raise ValueError(
           "A live belief provider requires full restore, not RPV injection"
         )
-      return self._step_belief_inputs(actions, process_noise, measurement_noise)
-    if process_noise is not None or measurement_noise is not None:
+      return self._step_belief_inputs(actions, measurement_noise)
+    if measurement_noise is not None:
       raise ValueError("Explicit rollout noises require a full belief provider")
     if self.estimator_input_config is not None:
       return self._step_estimator_inputs(actions, posterior)
@@ -732,7 +722,10 @@ class WorldModelEnv(ABC):
 
   def validate_policy_start(self, start):
     """Validate/copy complete initial conditions without touching provider state."""
-    self._check_policy_source()
+    # A prepared GT start contains its complete history, including recorded heads.
+    # Only fetching that history from replay requires a posterior cache.
+    if not self.unfiltered_policy:
+      self._check_policy_source()
     if not isinstance(start, BeliefRolloutStart) or not len(start):
       raise ValueError("A nonempty BeliefRolloutStart is required")
     self.check_policy_start_identity(start)
@@ -1024,7 +1017,7 @@ class WorldModelEnv(ABC):
       return self._observations_with_critic(self._sensor_history(), critic)
     return self.get_observations()
 
-  def _step_belief_inputs(self, actions, process_noise, measurement_noise):
+  def _step_belief_inputs(self, actions, measurement_noise):
     """Stage latent state, one measurement and belief as one transaction.
 
     Input validation precedes any random draw. After sampling, retries reuse
@@ -1037,7 +1030,6 @@ class WorldModelEnv(ABC):
     assert frame is not None
     inputs = (
       ("actions", actions, self.num_actions),
-      ("process_noise", process_noise, 70),
       ("measurement_noise", measurement_noise, 64),
     )
     for name, value, width in inputs:
@@ -1056,22 +1048,18 @@ class WorldModelEnv(ABC):
     if pending is None:
       # Autograd and retries must both see the realized samples, even when the
       # caller reuses a noise tensor as mutable storage for another transition.
-      def sample(value, width):
-        if value is None:
-          return torch.randn(
-            self.num_envs, width, device=actions.device, dtype=actions.dtype
-          )
-        return value.clone()
-
-      process_noise = sample(process_noise, 70)
-      measurement_noise = sample(measurement_noise, 64)
+      if measurement_noise is None:
+        measurement_noise = torch.randn(
+          self.num_envs, 64, device=actions.device, dtype=actions.dtype
+        )
+      else:
+        measurement_noise = measurement_noise.clone()
       aux, rep, joints, term_prob, rewards = self._wm_step(
         self.rep_state,
         self.aux_state,
         actions,
         self.last_actions,
         self.sim_ctx,
-        process_noise=process_noise,
       )
       sensor = self._sensor_from_state(
         rep, aux, joints, actions, self.sim_ctx, measurement_noise=measurement_noise
@@ -1086,7 +1074,6 @@ class WorldModelEnv(ABC):
           if value is not None and value.requires_grad
         },
         actions=actions,
-        process_noise=process_noise,
         measurement_noise=measurement_noise,
         aux=aux,
         rep=rep,
@@ -1167,7 +1154,6 @@ class WorldModelEnv(ABC):
     actions: torch.Tensor,
     posterior: PosteriorInput | None,
     *,
-    process_noise=None,
     measurement_noise=None,
   ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict[str, object]]:
     """Stage the next frame; failed posterior validation leaves env state intact."""
@@ -1180,7 +1166,6 @@ class WorldModelEnv(ABC):
       actions,
       self.last_actions,
       self.sim_ctx,
-      process_noise=process_noise,
     )
     times = self._next_motion_times()
     sensor = None
@@ -1344,8 +1329,6 @@ class WorldModelEnv(ABC):
     action: torch.Tensor,
     last_action: torch.Tensor,
     sim_ctx: torch.Tensor,
-    *,
-    process_noise: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bundled dynamics + termination + reward for one env step.
 
@@ -1362,7 +1345,6 @@ class WorldModelEnv(ABC):
       last_action,
       sim_ctx,
       self._ref_body_state,
-      process_noise=process_noise,
     )
 
   def _wm_step_kernel(
@@ -1373,18 +1355,11 @@ class WorldModelEnv(ABC):
     last_action,
     sim_ctx,
     reference,
-    *,
-    process_noise,
   ):
     """Shared transition/reward math with explicit reference and latent state."""
-    if process_noise is None:
-      next_aux_state, next_rep_state = self.dynamics(
-        rep_state, action, aux_state, sim_ctx
-      )
-    else:
-      next_aux_state, next_rep_state = self.dynamics.sample(
-        rep_state, action, aux_state, sim_ctx, process_noise
-      )
+    next_aux_state, next_rep_state = self.dynamics(
+      rep_state, action, aux_state, sim_ctx
+    )
     next_joint_state = self.representation.joint_state(next_rep_state)
     ref_body_pos_w, ref_body_quat_w, ref_body_lin_vel_w, ref_body_ang_vel_w = reference
     term_prob = self._compute_term_prob(next_aux_state, ref_body_pos_w, ref_body_quat_w)

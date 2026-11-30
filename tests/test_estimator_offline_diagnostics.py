@@ -178,7 +178,7 @@ def test_real_record_checkpoint_identity_and_optional_imagined_rollout(tmp_path)
       bin_steps=2,
       window_frames=3,
       imagined_horizon=3,
-      imagined_samples=2,
+      imagined_samples=1,
       motion_file=motion,
     )
   assert model_report["round"] == model_report["collected_frames"] == 0
@@ -196,7 +196,7 @@ def test_real_record_checkpoint_identity_and_optional_imagined_rollout(tmp_path)
   assert report["process"]["windows"] == 1
   assert report["critic"]["censored_samples"] == 3
   assert report["critic"]["bootstrap_value_error"]["samples"] == 0
-  assert len(report["imagined"]["episodes"][0]["return_samples"]) == 2
+  assert len(report["imagined"]["episodes"][0]["return_samples"]) == 1
   for replayed, live in zip(
     report["fixed_record_posterior"], online["posterior_time_bins"], strict=True
   ):
@@ -292,25 +292,20 @@ def test_diagnostic_source_checks_training_seed_and_expanded_motion_files():
   )
 
 
-def test_positive_soft_tail_survives_numeric_underflow():
+def test_positive_soft_tail_survives_numeric_underflow(monkeypatch):
   from types import SimpleNamespace
 
-  from supermimic.imagined_diagnostics import _rollout
+  from supermimic import imagined_diagnostics
 
-  env = SimpleNamespace(
-    device="cpu",
-    clear_rollout=lambda: None,
-    reset_prepared=lambda _: None,
-    motion=SimpleNamespace(last_frame=lambda times: times + 499),
-    step=lambda *_args, **_kwargs: (None, torch.ones(1), torch.tensor([0.9]), {}),
+  valid = torch.zeros(1, dtype=torch.bool)
+  monkeypatch.setattr(imagined_diagnostics, "observe", lambda *_: (None, valid))
+  monkeypatch.setattr(
+    imagined_diagnostics,
+    "imagine_step",
+    lambda *_: (None, torch.ones(1), torch.tensor([0.9]), valid),
   )
-  start = SimpleNamespace(
-    motion_times=torch.zeros(1, dtype=torch.long), repeat_interleave=lambda _: None
+  _, survival, live_tail, invalid = imagined_diagnostics._return_prefix(
+    lambda _: None, None, SimpleNamespace(state=None), torch.zeros(400, 1, 64), 0.9
   )
-  report = _rollout(
-    lambda _: torch.zeros(1, 29), env, start, 400, 1, 0.9, torch.Generator()
-  )
-  assert report["discounted_tail_weight_mean"] == 0.0
-  assert report["samples_with_unscored_tail"] == 1
-  assert report["steps"] == 400
-  assert not report["clip_horizon_reached"]
+  assert survival.item() == 0.0
+  assert live_tail.item() and not invalid.item()

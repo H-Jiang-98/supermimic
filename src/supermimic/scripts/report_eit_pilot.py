@@ -679,7 +679,7 @@ def _audit_group(audit, group, p, validation, commands):
       "covariance_batch_size": p["covariance"]["batch_size"],
       "covariance_epochs": p["covariance"]["epochs"],
       "policy_n": p["policy"]["batch_size"],
-      "policy_k": p["policy"]["num_samples"],
+      "policy_k": p["policy"].get("num_samples", 1),
       "policy_h": p["policy"]["horizon"],
       "policy_microbatch": p["policy"]["microbatch_size"],
     }
@@ -704,7 +704,7 @@ def _audit_group(audit, group, p, validation, commands):
     maximum = (
       p["policy"]["num_batches"]
       * p["policy"]["batch_size"]
-      * p["policy"]["num_samples"]
+      * p["policy"].get("num_samples", 1)
       * p["policy"]["horizon"]
     )
     audit.require(

@@ -62,7 +62,7 @@ def _verify(checkpoint: Path, motion_file: Path, device: str, reference: Path):
     if evidence.get(key) != expected:
       raise ValueError(f"Live update reference {key} does not match checkpoint")
   loop = EITTrainingCfg(**saved_loop_config(saved))
-  policy_cfg = BeliefPolicyLearnerCfg(**saved["policy_config"])
+  policy_cfg = BeliefPolicyLearnerCfg.from_checkpoint(saved["policy_config"])
   env_cfg = load_env_cfg("SuperMimic-GenCoord-G1")
   env_cfg.seed = saved["training_seed"]
   motion = cast(MotionCommandCfg, env_cfg.commands["motion"])

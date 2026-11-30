@@ -405,7 +405,7 @@ def diagnose(
   window_frames=8,
   bin_steps=50,
   imagined_horizon=0,
-  imagined_samples=4,
+  imagined_samples=1,
   imagined_seed=2027,
   actor_gradients=False,
   gradient_seed=2028,
@@ -533,7 +533,7 @@ def main():
     help="Location of the original motion for imagined returns",
   )
   parser.add_argument("--imagined-horizon", type=int, default=0)
-  parser.add_argument("--imagined-samples", type=int, default=4)
+  parser.add_argument("--imagined-samples", type=int, choices=(1,), default=1)
   parser.add_argument("--imagined-seed", type=int, default=2027)
   parser.add_argument(
     "--actor-gradients",

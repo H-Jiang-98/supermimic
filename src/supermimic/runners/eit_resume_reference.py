@@ -453,6 +453,32 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
   if reference["verification_execution"] != execution_contract():
     raise ValueError("Live reference and verifier numeric execution contracts differ")
   inputs = reference["inputs"]
+  expected = reference["expected_policy"]
+  learner = expected["policy"]
+  config = saved_policy_config(learner["config"])
+  fixed_noises = inputs["noises"]
+  rng = learner["rng"]
+  if "num_samples" in learner["config"]:
+    # Legacy single-path references stored a zero process tensor and a K axis.
+    policy = training.policy
+    widths = (70, 64, 9) if policy._noisy_gt else (70, 64)
+    shape = (policy.cfg.horizon, len(inputs["starts"]["batch"]["motion_time"]), 1)
+    dtype = next(policy.actor.parameters()).dtype
+    if not isinstance(fixed_noises, tuple) or len(fixed_noises) != len(widths):
+      raise ValueError("Invalid legacy single-path reference noise tuple")
+    for noise, width in zip(fixed_noises, widths, strict=True):
+      if (
+        not isinstance(noise, torch.Tensor)
+        or noise.shape != (*shape, width)
+        or noise.dtype != dtype
+      ):
+        raise ValueError("Invalid legacy single-path reference noise shape or dtype")
+    process, *observations = fixed_noises
+    if process.contiguous().view(torch.uint8).any():
+      raise ValueError("Invalid legacy single-path reference process noise")
+    fixed_noises = tuple(noise.squeeze(2) for noise in observations)
+    rng = {key: state for key, state in rng.items() if key != "process"}
+  expected = dict(expected, policy=dict(learner, config=config, rng=rng))
   windows, pairs, anchor = _model_inputs(
     inputs, device, stream_covariance=training.cfg.lambda_nll is not None
   )
@@ -486,7 +512,7 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
       raise ValueError("Reference start motion differs from restored motion")
     starts = _policy_start(payload, replay, device)
     noises = training.policy.draw_noises(starts)
-    equal_tree(inputs["noises"], noises, "policy_noises")
+    equal_tree(fixed_noises, noises, "policy_noises")
     _warm_policy(
       training.runner._wm,
       training.learner,
@@ -494,16 +520,13 @@ def compare_reference_update(training, reference) -> dict[str, Any]:
       env,
       training.runner.cfg,
       payload,
-      inputs["noises"],
+      fixed_noises,
     )
     logs = training.policy.update_from(
-      starts, *(noise.to(device) for noise in inputs["noises"])
+      starts, *(noise.to(device) for noise in fixed_noises)
     )
-    expected = reference["expected_policy"]
-    expected_learner = expected["policy"]
-    expected_config = saved_policy_config(expected_learner["config"])
     equal_tree(
-      dict(expected, policy=dict(expected_learner, config=expected_config)),
+      expected,
       {
         "logs": logs,
         "actor": training.actor.state_dict(),

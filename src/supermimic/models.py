@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from rsl_rl.modules import EmpiricalNormalization
 from tensordict import TensorDict
 
-from supermimic.utils.lie_state import LieState, boxplus
+from supermimic.utils.lie_state import LieState
 from supermimic.utils.validation import validate_state_dict
 
 if TYPE_CHECKING:
@@ -241,19 +241,6 @@ class Dynamics(nn.Module):
       self.noise_factor(inputs),
     )
 
-  def sample_lie(
-    self,
-    state: LieState,
-    action: torch.Tensor,
-    sim_ctx: torch.Tensor,
-    epsilon: torch.Tensor,
-  ) -> LieState:
-    """Reparameterized matrix sample with caller-owned standard normal noise."""
-    if epsilon.shape != (*state.position.shape[:-1], 70):
-      raise ValueError("Process epsilon must match the batch shape and have 70 entries")
-    mean, lower = self.distribution_lie(state, action, sim_ctx)
-    return boxplus(mean, (lower @ epsilon.unsqueeze(-1)).squeeze(-1))
-
   def _normalized_inputs(
     self, rep_state: torch.Tensor, action: torch.Tensor, sim_ctx: torch.Tensor
   ) -> torch.Tensor:
@@ -276,19 +263,6 @@ class Dynamics(nn.Module):
     )
     next_aux, next_rep = mean.to_rep()
     return next_aux, next_rep, factor
-
-  def sample(
-    self,
-    rep_state: torch.Tensor,
-    action: torch.Tensor,
-    aux_state: torch.Tensor,
-    sim_ctx: torch.Tensor,
-    epsilon: torch.Tensor,
-  ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reparameterized sample using caller-owned standard normal noise."""
-    return self.sample_lie(
-      LieState.from_rep(aux_state, rep_state), action, sim_ctx, epsilon
-    ).to_rep()
 
   def _checkpoint_metadata(self) -> dict[str, Any]:
     from supermimic.utils.lie_state import STATE_LAYOUT_VERSION, TANGENT_VERSION

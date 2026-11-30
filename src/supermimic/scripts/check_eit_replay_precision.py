@@ -73,9 +73,11 @@ def rejected_frames(values, validate):
 
 
 def policy_probe(policy, starts, noises, horizon):
-  """Compare the stochastic value-gradient objective on identical paths and noises."""
+  """Compare the mean-rollout policy-gradient objective on identical paths and noises."""
   try:
-    returns, _, _ = policy._rollout(starts, *noises, horizon)
+    returns, _, _ = policy._rollout(
+      starts, noises[0], horizon, gt_noise=noises[1] if len(noises) > 1 else None
+    )
     gradient = torch.autograd.grad(
       returns.mean(), policy.actor.parameters(), allow_unused=True
     )
@@ -126,8 +128,8 @@ def audit(training, steps):
   if not len(candidates):
     raise ValueError("Need a retained training frame")
   chosen = candidates[torch.randperm(len(candidates))[: policy.cfg.batch_size]]
-  scored = starts.index(chosen).repeat_interleave(policy.cfg.num_samples)
-  noises = tuple(v.flatten(1, 2) for v in policy.draw_noises(starts.index(chosen)))
+  scored = starts.index(chosen)
+  noises = policy.draw_noises(scored)
   policy.actor.eval()
   policy.critic.eval().requires_grad_(False)
   ref_return, ref_grad = policy_probe(policy, scored, noises, horizon)
@@ -169,7 +171,7 @@ def audit(training, steps):
     ):
       try:
         belief = BeliefState(decoded_state, decoded_cov)
-        scored_belief = belief.index(chosen.repeat_interleave(policy.cfg.num_samples))
+        scored_belief = belief.index(chosen)
         ret, grad = policy_probe(
           policy, replace(scored, belief=scored_belief), noises, horizon
         )
@@ -230,7 +232,7 @@ def audit(training, steps):
     "main_replay_bytes_by_field": {k: v.nbytes for k, v in replay._storage.items()},
     "current_cache_bytes": cache.storage_bytes(),
     "policy_starts": len(chosen),
-    "policy_samples_per_start": policy.cfg.num_samples,
+    "policy_samples_per_start": 1,
     "policy_horizon": horizon,
     "formats": formats,
     "main_replay_field_casts": main_round_trips,
@@ -280,7 +282,7 @@ def main():
   try:
     runner = SuperMimicRunner(env, cfg, task, device="cpu")
     training = EITTraining(
-      runner, loop_cfg, BeliefPolicyLearnerCfg(**saved["policy_config"])
+      runner, loop_cfg, BeliefPolicyLearnerCfg.from_checkpoint(saved["policy_config"])
     )
     runner._wm.load_bundle(saved["world_model"])
     load_actor_checkpoint(training.actor, cfg, saved["actor"])

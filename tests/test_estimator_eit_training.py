@@ -84,7 +84,6 @@ def training(seed=31, *, group="mean", buffer_size=8, replay_ratio=1):
     EITTrainingCfg(validation_stride=2, validation_batch_size=2),
     BeliefPolicyLearnerCfg(
       batch_size=2,
-      num_samples=2,
       microbatch_size=2,
       horizon=2,
       critic_epochs=1,
@@ -147,7 +146,7 @@ def test_failed_restore_changes_no_component_or_rng(component):
   elif component == "rng":
     checkpoint["rng_cpu"] = torch.ones(2)
   else:
-    checkpoint["policy_config"]["num_samples"] += 1
+    checkpoint["policy_config"]["num_samples"] = 2
   before = target.state_dict()
   provider, replay = target.runner.posterior_provider, target.runner.replay_buffer
   with pytest.raises((ValueError, TypeError, RuntimeError)):
@@ -222,10 +221,9 @@ def test_restore_reproduces_next_model_and_policy_updates(tmp_path):
   times = torch.tensor([1, 2])
   starts = source.runner.wm_env.prepare_policy_starts(keys, times)
   target_starts = target.runner.wm_env.prepare_policy_starts(keys, times)
-  process = torch.randn(2, 2, 2, 70, dtype=torch.float64)
-  sensor = torch.randn(2, 2, 2, 64, dtype=torch.float64)
-  expected = source.policy.update_from(starts, process, sensor)
-  actual = target.policy.update_from(target_starts, process, sensor)
+  sensor = torch.randn(2, 2, 64, dtype=torch.float64)
+  expected = source.policy.update_from(starts, sensor)
+  actual = target.policy.update_from(target_starts, sensor)
   assert_tree(actual, expected)
   assert_tree(target.actor.state_dict(), source.actor.state_dict())
   assert_tree(target.policy.critic.state_dict(), source.policy.critic.state_dict())

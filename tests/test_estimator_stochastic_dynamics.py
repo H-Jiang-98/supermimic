@@ -71,75 +71,6 @@ def test_distribution_preserves_mean_and_initial_physical_scale():
     legacy.distribution(*args)
 
 
-def test_reparameterized_sampling_is_explicit_and_matches_right_local_covariance():
-  from supermimic.utils.lie_state import LieState, local_error
-
-  torch.manual_seed(4)
-  model, representation = make_dynamics()
-  args = model_inputs(representation, batch=1)
-  with torch.no_grad():
-    # Include cross terms, so a diagonal-only sampler cannot pass this check.
-    model.noise_head[-1].bias[1] = 0.4
-    model.noise_head[-1].bias[4] = -0.3
-    mean_aux, mean_rep, lower = model.distribution(*args)
-    mean = LieState.from_rep(mean_aux, mean_rep)
-    epsilon = torch.randn(1, 70, dtype=torch.float64)
-    rng = torch.random.get_rng_state()
-    first = model.sample(*args, epsilon)
-    second = model.sample(*args, epsilon)
-    assert torch.equal(rng, torch.random.get_rng_state())
-    for a, b in zip(first, second, strict=True):
-      torch.testing.assert_close(a, b, rtol=0, atol=0)
-    zero = LieState.from_rep(*model.sample(*args, torch.zeros_like(epsilon)))
-    torch.testing.assert_close(
-      local_error(mean, zero), torch.zeros_like(epsilon), atol=1e-14, rtol=0
-    )
-    errors = []
-    for _ in range(16):
-      chunk_args = tuple(value.expand(500, -1) for value in args)
-      sampled = LieState.from_rep(
-        *model.sample(*chunk_args, torch.randn(500, 70, dtype=torch.float64))
-      )
-      errors.append(local_error(mean, sampled))
-    error = torch.cat(errors)
-    covariance = lower[0] @ lower[0].T
-    scale = covariance.diagonal().sqrt()
-    whitened_by_std = error / scale
-    empirical = torch.cov(whitened_by_std.T)
-    target = covariance / (scale[:, None] * scale[None, :])
-    torch.testing.assert_close(
-      empirical.diagonal(), target.diagonal(), atol=0.055, rtol=0
-    )
-    assert (empirical - target).abs().max() < 0.06
-    assert (whitened_by_std.mean(0)).abs().max() < 0.04
-  with pytest.raises(ValueError, match="70 entries"):
-    model.sample(*args, torch.zeros(1, 69, dtype=torch.float64))
-
-
-def test_sample_gradients_reach_action_mean_and_noise_and_support_second_derivatives():
-  model, representation = make_dynamics()
-  rep, action, aux, context = model_inputs(representation)
-  action.requires_grad_()
-  epsilon = torch.linspace(-1.0, 1.0, 70, dtype=torch.float64).expand(2, 70)
-  sample_aux, sample_rep = model.sample(rep, action, aux, context, epsilon)
-  loss = sample_aux.square().sum() + sample_rep.square().sum()
-  action_gradient = torch.autograd.grad(
-    loss, action, create_graph=True, retain_graph=True
-  )[0]
-  second = torch.autograd.grad(
-    action_gradient.square().sum(), action, retain_graph=True
-  )[0]
-  loss.backward()
-  for value in (
-    action_gradient,
-    second,
-    model.mlp[-1].weight.grad,
-    model.noise_head[-1].weight.grad,
-  ):
-    assert torch.isfinite(value).all()
-    assert value.abs().sum() > 0
-
-
 def test_deterministic_checkpoint_preserves_existing_quaternion_format():
   source, representation = make_dynamics(stochastic=False)
   checkpoint = source.checkpoint()
@@ -172,9 +103,8 @@ def test_model_version_detects_parameter_and_normalizer_updates_and_checkpoint_r
   model.load_checkpoint(checkpoint)
   restored, _ = make_dynamics()
   restored.load_checkpoint(checkpoint)
-  epsilon = torch.randn(2, 70, dtype=torch.float64)
   for expected, actual in zip(
-    model.sample(*args, epsilon), restored.sample(*args, epsilon), strict=True
+    model.distribution(*args), restored.distribution(*args), strict=True
   ):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
   wrong = dict(checkpoint)

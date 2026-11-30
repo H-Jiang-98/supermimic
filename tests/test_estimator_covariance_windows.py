@@ -43,7 +43,7 @@ def collected(weight=1, stride=1):
 def test_policy_validates_start_once_across_samples_and_microbatches():
   loop = collected()
   policy, env = loop.policy, loop.runner.wm_env
-  policy.cfg = replace(policy.cfg, num_samples=2, microbatch_size=1)
+  policy.cfg = replace(policy.cfg, microbatch_size=1)
   with env.readonly_policy_motion():
     starts = policy.sample_starts()
     with patch.object(

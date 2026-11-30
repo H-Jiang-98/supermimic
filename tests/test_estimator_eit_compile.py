@@ -70,7 +70,7 @@ def test_fixed_policy_rollout_compiled(group, backend, tmp_path):
     tail.batch["motion_time"] = world.motion.last_frame(tail.motion_times)
 
     for inputs in (start, tail):
-      noises = [noise[:, :, 0] for noise in policy.draw_noises(inputs)]
+      noises = policy.draw_noises(inputs)
       results = []
       for stance in ("force_eager", "default"):
         with torch.compiler.set_stance(stance):
@@ -163,7 +163,6 @@ def _capture_and_compare(run, prepared, noises):
     # Reuse addresses with changed starts/noises; replay must execute new math.
     with torch.no_grad():
       noises[0].add_(0.05)
-      noises[1].sub_(0.03)
       prepared.state.belief.mean.position.add_(0.002)
       prepared.state.history.add_(0.001)
     graph.replay()

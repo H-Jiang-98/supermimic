@@ -69,11 +69,9 @@ class CapturedPolicyUpdate:
       "capture_seconds": self.capture_seconds,
     }
 
-  def __call__(
-    self, prepared, process_noise, measurement_noise, total_samples, permutation
-  ):
+  def __call__(self, prepared, measurement_noise, total_samples, permutation):
     self.check_state()
-    inputs = prepared, process_noise, measurement_noise, total_samples, permutation
+    inputs = prepared, measurement_noise, total_samples, permutation
     spec = _map_inputs(inputs, _layout, describe=True)
     if self._inputs is None:
 
@@ -95,7 +93,7 @@ class CapturedPolicyUpdate:
 
       with torch.no_grad():
         _map_inputs(inputs, copy, describe=True)
-    with torch.cuda.device(process_noise.device):
+    with torch.cuda.device(measurement_noise.device):
       current = torch.cuda.current_stream()
       if self.warmup_calls < 3:
         begin = perf_counter()

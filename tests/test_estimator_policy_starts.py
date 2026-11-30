@@ -1,4 +1,4 @@
-"""Versioned policy starts reuse recorded measurements across K trajectories."""
+"""Versioned policy starts reuse the recorded measurements for each replay key."""
 
 from unittest.mock import Mock
 
@@ -17,11 +17,9 @@ def test_unique_prefix_then_repeat_without_refusion_and_variable_batch():
   start = env.prepare_policy_starts(torch.tensor([0, 0, 1]), torch.tensor([0, 0, 0]))
   assert provider.estimator.correct.call_count == 2
   assert provider.state is None
-  expanded = start.repeat_interleave(2)
-  assert len(expanded) == 6
-  assert expanded.motion_times.tolist() == [0, 0, 0, 0, 4, 4]
+  assert start.motion_times.tolist() == [0, 0, 4]
   rng = torch.random.get_rng_state()
-  obs = env.reset_prepared(expanded.index([0, 1]))
+  obs = env.reset_prepared(start.index([0, 1]))
   assert env.num_envs == 2
   assert provider.estimator.correct.call_count == 2
   assert torch.equal(rng, torch.random.get_rng_state())
@@ -33,7 +31,7 @@ def test_unique_prefix_then_repeat_without_refusion_and_variable_batch():
   env.clear_rollout()
   assert provider.state is None
   assert env._past_sensors is None
-  env.reset_prepared(expanded.index([5]))
+  env.reset_prepared(start.index([2]))
   assert env.num_envs == 1
 
 
@@ -142,9 +140,7 @@ def test_mixed_clip_starts_repeat_complete_last_frame_and_advance_belief():
   assert obs["critic"].shape == (3, 1320)
   for step in range(1, 6):
     actions = torch.full((3, 29), step * 0.01)
-    obs, reward, _, _ = env.step(
-      actions, process_noise=torch.zeros(3, 70), measurement_noise=torch.zeros(3, 64)
-    )
+    obs, reward, _, _ = env.step(actions, measurement_noise=torch.zeros(3, 64))
     frames = torch.tensor([min(1 + step, 4), 4, 9])
     assert torch.equal(env.motion_times, frames)
     assert env.posterior_provider.state.time_index.tolist() == [step] * 3
@@ -223,9 +219,7 @@ def test_preflight_critic_is_returned_once_with_action_gradient(monkeypatch):
 
   build.reset_mock()
   action = torch.zeros(1, 29, requires_grad=True)
-  obs, _, _, _ = env.step(
-    action, process_noise=torch.zeros(1, 70), measurement_noise=torch.zeros(1, 64)
-  )
+  obs, _, _, _ = env.step(action, measurement_noise=torch.zeros(1, 64))
   assert build.call_count == 1
   independent = env.get_observations()
   for key in obs.keys():
@@ -265,7 +259,7 @@ def test_snapshot_at_held_frame_restores_next_transition():
   final, _, _, _ = env.step(torch.zeros(1, 29))
   snapshot = env.snapshot()
   action = torch.zeros(1, 29)
-  noises = dict(process_noise=torch.zeros(1, 70), measurement_noise=torch.zeros(1, 64))
+  noises = dict(measurement_noise=torch.zeros(1, 64))
   expected = env.step(action, **noises)
   env.reset_prepared(env.sample_policy_starts(1, [0]))
   restored = env.restore(snapshot)

@@ -202,6 +202,9 @@ def plan(config: dict, base: Path):
   environment, motion, output = resolve_paths(config["paths"], base)
   # Older configs may forward scalar --prior-* options through [training].
   training = dict(config["training"])
+  samples = training.pop("samples", 1)
+  if type(samples) is not int or samples != 1:
+    raise ValueError("Expected training.samples=1 (one rollout per start)")
   prior_settings = {
     name: training.pop("prior_" + name)
     for name in InitialPriorConfig.names

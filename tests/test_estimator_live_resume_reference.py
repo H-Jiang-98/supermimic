@@ -42,10 +42,15 @@ def test_private_reference_discards_live_graph_without_resetting_it():
   assert source.policy._policy_graph_stream is stream
 
 
+@pytest.mark.parametrize(
+  "legacy,group", [(False, "mean"), (True, "mean"), (True, "gt")]
+)
 def test_live_reference_is_generated_without_any_loader_and_preserves_live_state(
   tmp_path,
+  legacy,
+  group,
 ):
-  source = training()
+  source = training(group=group)
   advance(source)
   path = tmp_path / "training.pt"
   source.save(path)
@@ -72,8 +77,31 @@ def test_live_reference_is_generated_without_any_loader_and_preserves_live_state
   assert reference["source"] == REFERENCE_SOURCE
   equal_tree(source.state_dict(), before)
   equal_tree(torch.random.get_rng_state(), rng)
-  target = training(81)
+  if legacy:
+    for policy in (state["policy"], reference["expected_policy"]["policy"]):
+      policy["config"]["num_samples"] = 1
+      policy["rng"]["process"] = torch.Generator().get_state()
+    state["policy_config"]["num_samples"] = 1
+    inputs = reference["inputs"]
+    observations = tuple(noise.unsqueeze(2) for noise in inputs["noises"])
+    process = observations[0].new_zeros(*observations[0].shape[:-1], 70)
+    inputs["noises"] = (process, *observations)
+  target = training(81, group=group)
   target.load_state_dict(state)
+  if legacy:
+    for bad in (
+      (torch.zeros((0, 0, 1, 70), dtype=torch.bool), *observations),
+      (process[:, :0], *observations),
+      (process.bool(), *observations),
+      (torch.ones_like(process), *observations),
+      (process, observations[0].squeeze(2), *observations[1:]),
+      (process, observations[0].bool(), *observations[1:]),
+      (process, *observations[:-1], observations[-1][..., :-1]),
+      (process,),
+    ):
+      damaged = dict(reference, inputs=dict(inputs, noises=bad))
+      with pytest.raises(ValueError, match="legacy single-path reference"):
+        compare_reference_update(target, damaged)
   details = compare_reference_update(target, reference)
   assert details["mean_windows"] == 2
   assert len(details["policy_starts"]) == 2
@@ -243,7 +271,7 @@ def test_real_cpu_checkpoint_live_reference_and_independent_restore(tmp_path):
       runner,
       EITTrainingCfg(validation_stride=2),
       BeliefPolicyLearnerCfg(
-        batch_size=2, num_samples=2, microbatch_size=2, horizon=2, critic_epochs=1
+        batch_size=2, microbatch_size=2, horizon=2, critic_epochs=1
       ),
     )
     loop.before_checkpoint_commit = lambda path, state: write_live_reference(

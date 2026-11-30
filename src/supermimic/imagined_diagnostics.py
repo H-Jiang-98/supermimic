@@ -17,6 +17,7 @@ from supermimic.critic_inputs import CriticInputConfig
 from supermimic.envs.multi_task_world_model_env import MultiTaskWorldModelEnv
 from supermimic.envs.world_model_env import BeliefRolloutStart
 from supermimic.estimator import LieBeliefFilter
+from supermimic.imagined_rollout import imagine_step, observe, prepare_rollout
 from supermimic.motion_loader import motion_content_digest
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.reward_config import TrackingRewardCfg
@@ -48,12 +49,14 @@ def _head(ep, env, estimator, motion_digest, external_std):
     batch_size=[1],
     device=device,
   )
-  prior = BeliefState(
-    LieState.from_full(ep["prior_mean"][None].to(device)),
-    ep["prior_covariance"][None].to(device),
-  )
-  belief = estimator.correct(prior, sensor[:, :64])
-  belief = fuse_recorded_packet(estimator, belief, ep, slice(0, 1), external_std)
+  belief = None
+  if not env.unfiltered_policy:
+    prior = BeliefState(
+      LieState.from_full(ep["prior_mean"][None].to(device)),
+      ep["prior_covariance"][None].to(device),
+    )
+    belief = estimator.correct(prior, sensor[:, :64])
+    belief = fuse_recorded_packet(estimator, belief, ep, slice(0, 1), external_std)
   return BeliefRolloutStart(
     batch,
     belief,
@@ -65,26 +68,20 @@ def _head(ep, env, estimator, motion_digest, external_std):
 
 
 @torch.no_grad()
-def _rollout(actor, env, start, horizon, samples, gamma, generator):
-  env.clear_rollout()
-  obs = env.reset_prepared(start.repeat_interleave(samples))
+def _rollout(actor, env, start, horizon, gamma, generator):
+  state = start.batch["state"]
+  noise_args = dict(device=state.device, dtype=state.dtype, generator=generator)
+  measurement = torch.randn(horizon, len(start), 64, **noise_args)
+  gt = (
+    torch.randn(horizon, len(start), 9, **noise_args) if env.unfiltered_policy else None
+  )
+  prepared = prepare_rollout(env, start, horizon, measurement, gt)
+  returns, survival, live_tail, invalid = _return_prefix(
+    actor, env, prepared, measurement, gamma
+  )
+  if invalid.any():
+    raise FloatingPointError("Invalid imagined diagnostic rollout")
   last_frame = env.motion.last_frame(start.motion_times)
-  survival = torch.ones(samples, device=env.device, dtype=torch.float64)
-  live_tail = torch.full((samples,), gamma > 0, device=env.device, dtype=torch.bool)
-  returns = torch.zeros_like(survival)
-  for t in range(horizon):
-    obs, reward, done, _ = env.step(
-      actor(obs),
-      process_noise=torch.randn(samples, 70, device=env.device, generator=generator),
-      measurement_noise=torch.randn(
-        samples, 64, device=env.device, generator=generator
-      ),
-    )
-    returns += gamma**t * survival * reward
-    continuation = 1 - done
-    survival *= continuation
-    # A product of positive continuations can underflow before a path ends.
-    live_tail &= continuation > 0
   return {
     "steps": horizon,
     "clip_horizon_reached": bool(
@@ -95,6 +92,26 @@ def _rollout(actor, env, start, horizon, samples, gamma, generator):
     "samples_with_unscored_tail": int(live_tail.sum()),
     "discounted_tail_weight_mean": float(gamma**horizon * survival.mean()),
   }
+
+
+def _return_prefix(actor, env, prepared, measurement, gamma):
+  state = prepared.state
+  obs, invalid = observe(env, prepared, state, 0)
+  survival = torch.ones_like(invalid, dtype=torch.float64)
+  live_tail = torch.full_like(invalid, gamma > 0)
+  returns = torch.zeros_like(survival)
+  for step, noise in enumerate(measurement.unbind()):
+    state, reward, done, failed = imagine_step(
+      env, prepared, state, actor(obs), noise, step
+    )
+    obs, bad_features = observe(env, prepared, state, step + 1)
+    invalid = invalid | failed | bad_features
+    returns += gamma**step * survival * reward
+    continuation = 1 - done
+    survival *= continuation
+    # A product of positive continuations can underflow before a path ends.
+    live_tail &= continuation > 0
+  return returns, survival, live_tail, invalid
 
 
 def _compare_returns(imagined, ep, physical, gamma, same_policy, same_reward=True):
@@ -150,7 +167,7 @@ def _inference_device_view(saved, device):
 
 
 @contextmanager
-def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
+def _episode_head_environment(saved, cfg, record, device, motion_file):
   """A private frozen model and replay for independent episode-head diagnostics."""
   motion_file = Path(motion_file or record["motion_file"])
   if file_sha256(motion_file) != record["motion_sha256"]:
@@ -168,7 +185,7 @@ def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
       saved["world_model"]["estimator"]["default_joint_pos"].to(device),
       config=cfg.filter_config,
     )
-    # An empty, private replay seals externally reconstructed starts for reset_prepared.
+    # The private replay identifies the starts reconstructed from this recording.
     replay = ReplayBuffer(
       {k: FieldSpec(dtype=torch.bool) for k in ("terminated", "truncated")},
       1,
@@ -179,7 +196,7 @@ def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
       wm.dynamics,
       wm.representation,
       env,
-      samples,
+      1,
       replay,
       actor.task_specs,
       cfg.history_length,
@@ -204,12 +221,12 @@ def _episode_head_environment(saved, cfg, record, samples, device, motion_file):
 def compare_episode_heads(
   saved, cfg, record, critic_scores, horizon, samples, seed, device, *, motion_file=None
 ):
+  if samples != 1:
+    raise ValueError("Imagined return diagnostics require samples=1")
   eval_cfg = replace(
     cfg, reward=TrackingRewardCfg.from_dict(critic_scores["record_reward"])
   )
-  with _episode_head_environment(
-    saved, eval_cfg, record, samples, device, motion_file
-  ) as (
+  with _episode_head_environment(saved, eval_cfg, record, device, motion_file) as (
     actor,
     imagined,
     estimator,
@@ -225,7 +242,7 @@ def compare_episode_heads(
       ):
         start = _head(ep, imagined, estimator, digest, record.get("external_std"))
         values = _rollout(
-          actor, imagined, start, horizon, samples, critic_scores["gamma"], generator
+          actor, imagined, start, horizon, critic_scores["gamma"], generator
         )
         values.update(
           _compare_returns(
@@ -255,8 +272,8 @@ def episode_head_actor_gradients(
 ):
   """Training-input actor gradients at independently recorded physical heads.
 
-  Noise comes from a private seeded generator. The saved policy's H, K and
-  microbatch schedule are retained; available episode heads determine N.
+  Noise comes from a private seeded generator. The saved horizon and microbatch
+  size apply to the available episode heads.
   """
   from supermimic.actor_gradient_diagnostics import actor_objective_gradients
   from supermimic.learners.belief_policy_learner import (
@@ -266,7 +283,7 @@ def episode_head_actor_gradients(
 
   if type(max_episodes) is not int or max_episodes < 1:
     raise ValueError("Gradient diagnostics need positive max_episodes")
-  policy_cfg = BeliefPolicyLearnerCfg(**saved["policy_config"])
+  policy_cfg = BeliefPolicyLearnerCfg.from_checkpoint(saved["policy_config"])
   selected = record["episodes"][:max_episodes]
   device = torch.device(device)
   devices = (
@@ -276,9 +293,12 @@ def episode_head_actor_gradients(
   )
   with (
     torch.random.fork_rng(devices=devices),
-    _episode_head_environment(
-      saved, cfg, record, policy_cfg.num_samples, str(device), motion_file
-    ) as (actor, imagined, estimator, digest),
+    _episode_head_environment(saved, cfg, record, str(device), motion_file) as (
+      actor,
+      imagined,
+      estimator,
+      digest,
+    ),
   ):
     learner = BeliefActorCriticPolicyLearner(actor, critic, imagined, policy_cfg)
     # The diagnostic must use the actual saved actor objective even if a later
@@ -297,19 +317,27 @@ def episode_head_actor_gradients(
         ]
       )
       parameter = next(actor.parameters())
-      noises = [
+      measurement = torch.randn(
+        policy_cfg.horizon,
+        len(starts),
+        64,
+        dtype=parameter.dtype,
+        device=device,
+        generator=generator,
+      )
+      gt_noise = (
         torch.randn(
           policy_cfg.horizon,
           len(starts),
-          policy_cfg.num_samples,
-          width,
+          9,
           dtype=parameter.dtype,
           device=device,
           generator=generator,
         )
-        for width in (70, 64)
-      ]
-    result = actor_objective_gradients(learner, starts, *noises)
+        if cfg.estimator_inputs.group == "gt"
+        else None
+      )
+    result = actor_objective_gradients(learner, starts, measurement, gt_noise)
   return {
     "seed": seed,
     "start_source": "independent_recorded_episode_heads",

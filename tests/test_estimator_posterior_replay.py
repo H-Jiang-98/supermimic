@@ -239,8 +239,8 @@ def test_cache_preparation_has_no_filter_calls_and_keeps_mixed_sources_and_order
     starts = loop.update_input_normalization(
       loop.runner.replay_buffer.posterior_frames([1]), keys
     )
-    obs = env.reset_prepared(starts.repeat_interleave(2))
-  assert len(obs) == 8
+    obs = env.reset_prepared(starts)
+  assert len(obs) == len(keys)
   assert torch.equal(starts.batch["time_index"], keys[:, 1])
   assert starts.batch["posterior_revision"].unique().numel() == 3
   # The source revision differs from the current model, but next imagined filter

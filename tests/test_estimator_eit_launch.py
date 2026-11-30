@@ -27,6 +27,15 @@ def config():
   }
 
 
+def test_legacy_samples_option(config, tmp_path):
+  default = plan(config, tmp_path)
+  config["training"]["samples"] = 1
+  assert plan(config, tmp_path) == default
+  config["training"]["samples"] = 2
+  with pytest.raises(ValueError, match="training.samples=1"):
+    plan(config, tmp_path)
+
+
 @pytest.mark.parametrize("absolute", [False, True])
 def test_reuse_initialization(config, tmp_path, absolute):
   root = tmp_path / "ckpt"

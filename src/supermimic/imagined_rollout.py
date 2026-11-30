@@ -81,24 +81,18 @@ class RolloutResult:
 
 @torch.inference_mode(False)
 @torch.no_grad()
-def prepare_rollout(
-  env, start, horizon, process_noise, measurement_noise, gt_noise=None
-):
+def prepare_rollout(env, start, horizon, measurement_noise, gt_noise=None):
   """Validate/copy detached initial conditions; precompute clip-clamped references."""
   batch, belief = env.validate_policy_start(start)
   if type(horizon) is not int or horizon < 1:
     raise ValueError("Rollout horizon must be positive")
-  for name, noise, width in (
-    ("process", process_noise, 70),
-    ("measurement", measurement_noise, 64),
+  if (
+    measurement_noise.shape != (horizon, len(start), 64)
+    or measurement_noise.device != batch["state"].device
+    or measurement_noise.dtype != batch["state"].dtype
+    or not torch.isfinite(measurement_noise).all()
   ):
-    if (
-      noise.shape != (horizon, len(start), width)
-      or noise.device != batch["state"].device
-      or noise.dtype != batch["state"].dtype
-      or not torch.isfinite(noise).all()
-    ):
-      raise ValueError(f"Invalid rollout {name} noise")
+    raise ValueError("Invalid rollout measurement noise")
   if env.estimator_input_config.group == "gt":
     if (
       gt_noise is None
@@ -208,7 +202,6 @@ def imagine_step(
   prepared,
   state,
   actions,
-  process_noise,
   measurement_noise,
   step,
   *,
@@ -223,7 +216,6 @@ def imagine_step(
     state.last_action,
     prepared.context,
     prepared.bodies_at(step),
-    process_noise=process_noise,
   )
   sensor = env.representation.compute_actor_sensor(
     rep,

@@ -244,7 +244,10 @@ def diagnostic_structure_errors(
       "gradient_dot_product",
     ):
       number(gradient.get(key), f"actor_gradients.{key}")
-    for key in ("process_noise_sha256", "measurement_noise_sha256"):
+    hashes = ["measurement_noise_sha256"]
+    if gradient.get("samples_per_start", 1) != 1:
+      hashes.append("process_noise_sha256")  # Historical multi-path diagnostics.
+    for key in hashes:
       value = gradient.get(key)
       require(
         isinstance(value, str)
@@ -298,7 +301,7 @@ def supplementary(
       and gradient.get("actor_state_source")
       == ("truth" if group == "A" else "posterior")
       and gradient.get("starts", 0) > 0
-      and gradient.get("samples_per_start") == p["policy"]["num_samples"]
+      and gradient.get("samples_per_start") == p["policy"].get("num_samples", 1)
       and gradient.get("horizon") == p["policy"]["horizon"]
       and gradient.get("microbatch_size") == p["policy"]["microbatch_size"],
       f"{group}: actor gradient scope/configuration mismatch",
@@ -318,7 +321,7 @@ def supplementary(
         steps = horizon * len(heads)
         if offline.get("version") == "eit_independent_diagnostics_v1":
           steps = sum(min(horizon, ep["reference_steps"]) for ep in heads)
-        expected_steps = p["policy"]["num_samples"] * steps
+        expected_steps = p["policy"].get("num_samples", 1) * steps
         audit.require(
           gradient.get("starts") == len(heads)
           and gradient.get("episode_ids") == [ep["env_id"] for ep in heads]
@@ -351,7 +354,10 @@ def supplementary(
       "gradient_dot_product",
     ):
       audit.require(_finite(gradient.get(key)), f"{group}: invalid {key}")
-    for key in ("process_noise_sha256", "measurement_noise_sha256"):
+    hashes = ["measurement_noise_sha256"]
+    if gradient.get("samples_per_start", 1) != 1:
+      hashes.append("process_noise_sha256")  # Historical multi-path diagnostics.
+    for key in hashes:
       value = gradient.get(key)
       audit.require(
         isinstance(value, str)

@@ -1,4 +1,4 @@
-"""Pathwise policy gradients through full belief and stochastic imagined states.
+"""Pathwise policy gradients through belief and mean world-model transitions.
 
 The world model and critic weights are fixed during the actor backward pass;
 their input derivatives remain live. Replay prefixes are detached boundaries.
@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import math
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass, replace
+from dataclasses import KW_ONLY, asdict, dataclass, replace
 
 import torch
 from torch import nn
@@ -36,7 +36,7 @@ from supermimic.utils.profiling import StreamTimer
 @dataclass(frozen=True)
 class BeliefPolicyLearnerCfg:
   batch_size: int = 4096
-  num_samples: int = 1
+  _: KW_ONLY
   microbatch_size: int = 16
   horizon: int = 32
   num_batches: int = 1
@@ -57,7 +57,6 @@ class BeliefPolicyLearnerCfg:
   def __post_init__(self):
     for key in (
       "batch_size",
-      "num_samples",
       "microbatch_size",
       "horizon",
       "num_batches",
@@ -84,12 +83,20 @@ class BeliefPolicyLearnerCfg:
     if type(self.policy_transition_jacobian_grad) is not bool:
       raise ValueError("policy_transition_jacobian_grad must be boolean")
 
+  @classmethod
+  def from_checkpoint(cls, saved):
+    return cls(**saved_policy_config(saved))
+
   def matches_checkpoint(self, saved) -> bool:
     return isinstance(saved, dict) and asdict(self) == saved_policy_config(saved)
 
 
 def saved_policy_config(config: dict) -> dict:
-  """Older checkpoints and live references always differentiated the transition Jacobian."""
+  """Normalize legacy policy configuration before construction or comparison."""
+  config = dict(config)
+  samples = config.pop("num_samples", 1)
+  if type(samples) is not int or samples != 1:
+    raise ValueError("Policy training requires one rollout per start (samples=1)")
   grad = config.get("policy_transition_jacobian_grad", True)
   if type(grad) is not bool:
     raise ValueError("policy_transition_jacobian_grad must be boolean")
@@ -164,10 +171,11 @@ class BeliefActorCriticPolicyLearner:
     self.actor_steps = self.critic_steps = 0
     parameter = next(actor.parameters())
     self.generators = {}
-    streams = ("sampling", "process", "measurement", "critic")
+    # Keep seed offsets stable for existing single-path training runs.
+    streams = [(0, "sampling"), (2, "measurement"), (3, "critic")]
     if getattr(wm_env, "estimator_input_config", None) is not None:
-      streams += ("gt",)
-    for offset, name in enumerate(streams):
+      streams.append((4, "gt"))
+    for offset, name in streams:
       generator = torch.Generator(device=parameter.device)
       generator.manual_seed((torch.initial_seed() + offset) % (2**63 - 1))
       self.generators[name] = generator
@@ -312,14 +320,12 @@ class BeliefActorCriticPolicyLearner:
       self._policy_graph.check_state()
     return self._policy_graph
 
-  def _actor_backward(
-    self, prepared, process_noise, measurement_noise, count, *, starts=None
-  ):
+  def _actor_backward(self, prepared, measurement_noise, count, *, starts=None):
     """Capture body: accumulate into stable gradients; return detached outputs."""
     result = self._rollout_kernel(
-      prepared, process_noise, measurement_noise, self.cfg.horizon, starts=starts
+      prepared, measurement_noise, self.cfg.horizon, starts=starts
     )
-    size = process_noise.shape[1]
+    size = measurement_noise.shape[1]
     (-result.returns.sum() / count + result.auxiliary_loss * size / count).backward()
     return (
       tuple(value.detach() for value in result.critic_data),
@@ -333,19 +339,7 @@ class BeliefActorCriticPolicyLearner:
 
   def draw_noises(self, starts):
     parameter = next(self.actor.parameters())
-    shape = (self.cfg.horizon, len(starts), self.cfg.num_samples)
-    # Keep the fixed tensor interface without consuming the process RNG for K=1.
-    process = (
-      torch.zeros(*shape, 70, dtype=parameter.dtype, device=parameter.device)
-      if self.cfg.num_samples == 1
-      else torch.randn(
-        *shape,
-        70,
-        dtype=parameter.dtype,
-        device=parameter.device,
-        generator=self.generators["process"],
-      )
-    )
+    shape = (self.cfg.horizon, len(starts))
     measurement = torch.randn(
       *shape,
       64,
@@ -354,22 +348,22 @@ class BeliefActorCriticPolicyLearner:
       generator=self.generators["measurement"],
     )
     if self._noisy_gt:
-      return process, measurement, self.draw_gt_noise(shape)
-    return process, measurement
+      return measurement, self.draw_gt_noise(shape)
+    return (measurement,)
 
   @property
   def _noisy_gt(self):
     config = getattr(self.wm_env, "estimator_input_config", None)
     return config is not None and config.group == "gt"
 
-  def draw_gt_noise(self, shape):
+  def draw_gt_noise(self, shape, *, generator=None):
     parameter = next(self.actor.parameters())
     return torch.randn(
       *shape,
       9,
       device=parameter.device,
       dtype=parameter.dtype,
-      generator=self.generators["gt"],
+      generator=self.generators["gt"] if generator is None else generator,
     )
 
   def sample_start_keys(self, episode_ids):
@@ -416,21 +410,17 @@ class BeliefActorCriticPolicyLearner:
       )
     return means
 
-  def _validate_noises(self, starts, process_noise, measurement_noise):
+  def _validate_noises(self, starts, measurement_noise):
     if len(starts) < 1:
       raise ValueError("Policy needs at least one prepared start")
     parameter = next(self.actor.parameters())
-    for name, noise, width in (
-      ("process", process_noise, 70),
-      ("measurement", measurement_noise, 64),
+    if (
+      measurement_noise.shape != (self.cfg.horizon, len(starts), 64)
+      or measurement_noise.dtype != parameter.dtype
+      or measurement_noise.device != parameter.device
+      or not torch.isfinite(measurement_noise).all()
     ):
-      if (
-        noise.shape != (self.cfg.horizon, len(starts), self.cfg.num_samples, width)
-        or noise.dtype != parameter.dtype
-        or noise.device != parameter.device
-        or not torch.isfinite(noise).all()
-      ):
-        raise ValueError(f"Invalid policy {name} noise")
+      raise ValueError("Invalid policy measurement noise")
 
   @property
   def _uses_tensor_rollout(self):
@@ -444,34 +434,26 @@ class BeliefActorCriticPolicyLearner:
       self.wm_env.clear_rollout()
 
   def _rollout(
-    self, starts, process_noise, measurement_noise, horizon, *, return_components=False
+    self, starts, measurement_noise, horizon, *, gt_noise=None, return_components=False
   ):
     """Compatibility tuple for diagnostic callers; state is returned by _rollout_result."""
-    result = self._rollout_result(starts, process_noise, measurement_noise, horizon)
+    result = self._rollout_result(starts, measurement_noise, horizon, gt_noise)
     if result.invalid.any():
       raise FloatingPointError("Invalid imagined rollout")
     return result.legacy_tuple(return_components)
 
-  def _rollout_result(
-    self, starts, process_noise, measurement_noise, horizon, gt_noise=None
-  ):
+  def _rollout_result(self, starts, measurement_noise, horizon, gt_noise=None):
     if self._noisy_gt and gt_noise is None:
       gt_noise = self.draw_gt_noise((horizon, len(starts)))
     prepared = (
-      prepare_rollout(
-        self.wm_env, starts, horizon, process_noise, measurement_noise, gt_noise
-      )
+      prepare_rollout(self.wm_env, starts, horizon, measurement_noise, gt_noise)
       if self._uses_tensor_rollout
       else None
     )
-    result = self._rollout_kernel(
-      prepared, process_noise, measurement_noise, horizon, starts=starts
-    )
+    result = self._rollout_kernel(prepared, measurement_noise, horizon, starts=starts)
     return result
 
-  def _rollout_kernel(
-    self, prepared, process_noise, measurement_noise, horizon, *, starts=None
-  ):
+  def _rollout_kernel(self, prepared, measurement_noise, horizon, *, starts=None):
     """Fixed tensor rollout, including bootstrap/GAE, with explicit result/status.
 
     ``prepared`` is required for production belief training. The None branch
@@ -479,19 +461,19 @@ class BeliefActorCriticPolicyLearner:
     No preparation, state commits or device-to-host checks occur in the tensor path.
     """
     cfg, env = self.cfg, self.wm_env
-    count = process_noise.shape[1]
+    count = measurement_noise.shape[1]
     state = prepared.state if prepared is not None else None
     if prepared is None:
       obs = env.reset_prepared(starts)
-      invalid = torch.zeros(count, device=process_noise.device, dtype=torch.bool)
+      invalid = torch.zeros(count, device=measurement_noise.device, dtype=torch.bool)
     else:
       obs, invalid = observe(env, prepared, state, 0)
-    survival = process_noise.new_ones(count)
+    survival = measurement_noise.new_ones(count)
     returns = torch.zeros_like(survival)
     observations, rewards, dones, weights = [], [], [], []
     aux_loss = 0.0
-    saturation = process_noise.new_zeros(())
-    film_scale = process_noise.new_zeros(2)
+    saturation = measurement_noise.new_zeros(())
+    film_scale = measurement_noise.new_zeros(2)
     scope = (
       nullcontext()
       if prepared is not None
@@ -529,12 +511,6 @@ class BeliefActorCriticPolicyLearner:
         if prepared is None:
           obs, reward, done, _ = env.step(
             actions,
-            # Custom analytical environments retain their tensor-noise protocol.
-            process_noise=(
-              torch.zeros_like(process_noise[t])
-              if cfg.num_samples == 1
-              else process_noise[t]
-            ),
             measurement_noise=measurement_noise[t],
           )
         else:
@@ -543,8 +519,6 @@ class BeliefActorCriticPolicyLearner:
             prepared,
             state,
             actions,
-            # None selects Dynamics.forward directly, bypassing process sampling.
-            None if cfg.num_samples == 1 else process_noise[t],
             measurement_noise[t],
             t,
             transition_jacobian_grad=cfg.policy_transition_jacobian_grad,
@@ -609,19 +583,17 @@ class BeliefActorCriticPolicyLearner:
     ):
       raise FloatingPointError("Missing or non-finite policy gradient")
 
-  def update_from(self, starts, process_noise, measurement_noise, gt_noise=None):
+  def update_from(self, starts, measurement_noise, gt_noise=None):
     """One actor step and configured critic epochs, with fixed caller-owned noise."""
     try:
-      self._validate_noises(starts, process_noise, measurement_noise)
+      self._validate_noises(starts, measurement_noise)
       if self._noisy_gt:
         if gt_noise is None:
-          gt_noise = self.draw_gt_noise(
-            (self.cfg.horizon, len(starts), self.cfg.num_samples)
-          )
+          gt_noise = self.draw_gt_noise((self.cfg.horizon, len(starts)))
         if (
-          gt_noise.shape != (*process_noise.shape[:-1], 9)
-          or gt_noise.dtype != process_noise.dtype
-          or gt_noise.device != process_noise.device
+          gt_noise.shape != (*measurement_noise.shape[:-1], 9)
+          or gt_noise.dtype != measurement_noise.dtype
+          or gt_noise.device != measurement_noise.device
           or not torch.isfinite(gt_noise).all()
         ):
           raise ValueError("Invalid policy GT noise")
@@ -631,26 +603,20 @@ class BeliefActorCriticPolicyLearner:
         starts = replace(starts, batch=batch, belief=belief)
         if self._actor_with_aux is None:
           raise TypeError("Belief training actor requires forward_with_aux")
-      count = len(starts) * self.cfg.num_samples
+      count = len(starts)
       graph = self._select_policy_graph(count)
       if graph is not None:
-        return self._update_with_graph(
-          graph, starts, process_noise, measurement_noise, gt_noise
-        )
+        return self._update_with_graph(graph, starts, measurement_noise, gt_noise)
       stream = self._policy_graph_stream
       if stream is None:
-        return self._update_from_eager(
-          starts, process_noise, measurement_noise, gt_noise
-        )
+        return self._update_from_eager(starts, measurement_noise, gt_noise)
       # Keep critic as well as actor AccumulateGrad on its original stream after
       # restore, recapture or an eager fallback.
       current = torch.cuda.current_stream(stream.device)
       stream.wait_stream(current)
       try:
         with torch.cuda.stream(stream):
-          return self._update_from_eager(
-            starts, process_noise, measurement_noise, gt_noise
-          )
+          return self._update_from_eager(starts, measurement_noise, gt_noise)
       finally:
         current.wait_stream(stream)
     except Exception:
@@ -659,15 +625,12 @@ class BeliefActorCriticPolicyLearner:
         optimizer.zero_grad(set_to_none=True)
       raise
 
-  def _update_from_eager(self, starts, process_noise, measurement_noise, gt_noise=None):
+  def _update_from_eager(self, starts, measurement_noise, gt_noise=None):
     timer = StreamTimer(next(self.actor.parameters()).device)
     cfg, env = self.cfg, self.wm_env
-    if cfg.num_samples > 1:
-      starts = starts.repeat_interleave(cfg.num_samples)
-    process_noise = process_noise.detach().flatten(1, 2)
-    measurement_noise = measurement_noise.detach().flatten(1, 2)
+    measurement_noise = measurement_noise.detach()
     if gt_noise is not None:
-      gt_noise = gt_noise.detach().flatten(1, 2)
+      gt_noise = gt_noise.detach()
     count = len(starts)
     modules = (self.actor, self.critic, env.dynamics, env.representation)
     data, totals = [], {}
@@ -701,7 +664,6 @@ class BeliefActorCriticPolicyLearner:
             with timer.measure("policy_backward_seconds"):
               arguments = (
                 prepared,
-                process_noise[:, selected],
                 measurement_noise[:, selected],
                 count,
               )
@@ -777,23 +739,18 @@ class BeliefActorCriticPolicyLearner:
         if not self._uses_tensor_rollout and hasattr(self.actor, "_aux_loss"):
           self.actor._aux_loss = next(self.actor.parameters()).new_empty(0)
 
-  def _update_with_graph(
-    self, graph, starts, process_noise, measurement_noise, gt_noise=None
-  ):
+  def _update_with_graph(self, graph, starts, measurement_noise, gt_noise=None):
     cfg, env = self.cfg, self.wm_env
-    timer = StreamTimer(process_noise.device)
+    timer = StreamTimer(measurement_noise.device)
     modules = (self.actor, self.critic, env.dynamics, env.representation)
     with env.readonly_policy_motion(), env.dynamics.readonly(), _module_modes(modules):
       for module in (env.dynamics, env.representation):
         module.eval().requires_grad_(False)
         module.zero_grad(set_to_none=True)
       with timer.measure("policy_prepare_seconds"):
-        if cfg.num_samples > 1:
-          starts = starts.repeat_interleave(cfg.num_samples)
-        process_noise = process_noise.detach().flatten(1, 2)
-        measurement_noise = measurement_noise.detach().flatten(1, 2)
+        measurement_noise = measurement_noise.detach()
         if gt_noise is not None:
-          gt_noise = gt_noise.detach().flatten(1, 2)
+          gt_noise = gt_noise.detach()
         count = len(starts)
         prepared = []
         for offset in range(0, count, cfg.microbatch_size):
@@ -813,13 +770,11 @@ class BeliefActorCriticPolicyLearner:
         minibatches = min(cfg.critic_minibatches, samples)
         permutation = torch.randperm(
           samples // minibatches * minibatches,
-          device=process_noise.device,
+          device=measurement_noise.device,
           generator=self.generators["critic"],
         )
       with timer.measure("policy_update_seconds"):
-        metrics, invalid = graph(
-          tuple(prepared), process_noise, measurement_noise, count, permutation
-        )
+        metrics, invalid = graph(tuple(prepared), measurement_noise, count, permutation)
       # The complete update has executed, even if its results fail validation.
       self.actor_steps += 1
       self.critic_steps += cfg.critic_epochs * minibatches
@@ -841,9 +796,7 @@ class BeliefActorCriticPolicyLearner:
       self.last_profile = timer.seconds()
       return metrics
 
-  def _policy_update(
-    self, prepared, process_noise, measurement_noise, count, permutation
-  ):
+  def _policy_update(self, prepared, measurement_noise, count, permutation):
     """Single capture body: all actor microbatches and all critic optimizer steps."""
     cfg = self.cfg
     self.actor.train().requires_grad_(True)
@@ -851,12 +804,12 @@ class BeliefActorCriticPolicyLearner:
     for optimizer in self.actor_optimizers:
       optimizer.zero_grad(set_to_none=False)
     data, totals = [], {}
-    invalid = process_noise.new_zeros((), dtype=torch.bool)
+    invalid = measurement_noise.new_zeros((), dtype=torch.bool)
     for index, batch in enumerate(prepared):
       offset = index * cfg.microbatch_size
       selected = slice(offset, offset + cfg.microbatch_size)
       regression, metrics, failed = self._actor_backward(
-        batch, process_noise[:, selected], measurement_noise[:, selected], count
+        batch, measurement_noise[:, selected], count
       )
       data.append(regression)
       invalid.logical_or_(failed.any())
@@ -971,6 +924,8 @@ class BeliefActorCriticPolicyLearner:
       for optimizer, supplied in zip(optimizers, saved, strict=True):
         validate_optimizer_state(optimizer, supplied, state.get(f"{name}_steps"))
     rng = state.get("rng")
+    if isinstance(rng, dict) and "num_samples" in state["config"]:
+      rng = {name: value for name, value in rng.items() if name != "process"}
     if not isinstance(rng, dict) or set(rng) != set(self.generators):
       raise ValueError("Policy RNG streams mismatch")
     for name, generator in self.generators.items():

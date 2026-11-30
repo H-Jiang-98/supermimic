@@ -8,7 +8,7 @@ import torch
 
 from supermimic.actor_gradient_diagnostics import actor_objective_gradients
 from supermimic.scripts.check_eit_training import equal_tree
-from tests.test_estimator_belief_policy import setup
+from tests.test_estimator_belief_policy import real_setup, setup
 
 
 def test_inference_device_view_moves_calibration_without_mutating_or_copying_optimizers():
@@ -63,7 +63,7 @@ def test_gradient_components_sum_to_training_gradient_and_microbatches_agree():
   assert result["bootstrap_return"] == pytest.approx(
     float(training["Policy/bootstrap"]), rel=1e-12
   )
-  assert result["effective_imagined_steps"] == 18
+  assert result["effective_imagined_steps"] == 9
   assert result["reward_gradient_norm"] > 0
   assert result["bootstrap_gradient_norm"] > 0
 
@@ -105,13 +105,27 @@ def test_diagnostic_preserves_weights_buffers_gradients_modes_and_rng():
   assert learner.wm_env.state is None
 
 
+def test_gt_diagnostic_default_noise_matches_fixed_draw_and_preserves_training_rng():
+  learner = real_setup("gt")
+  starts = learner.wm_env.prepare_policy_starts(
+    torch.arange(3), torch.zeros(3, dtype=torch.long)
+  )
+  measurement, _ = learner.draw_noises(starts)
+  before = learner.generators["gt"].get_state().clone()
+  implicit = actor_objective_gradients(learner, starts, measurement)
+  assert torch.equal(before, learner.generators["gt"].get_state())
+  gt = learner.draw_gt_noise(measurement.shape[:2])
+  after = learner.generators["gt"].get_state().clone()
+  explicit = actor_objective_gradients(learner, starts, measurement, gt)
+  assert torch.equal(after, learner.generators["gt"].get_state())
+  assert implicit == explicit
+
+
 def test_each_component_gradient_matches_fixed_noise_finite_difference():
   learner, starts, noises = setup()
   starts = starts.index(slice(2, 3))
   noises = tuple(noise[:, 2:3] for noise in noises)
   result = actor_objective_gradients(learner, starts, *noises)
-  repeated = starts.repeat_interleave(learner.cfg.num_samples)
-  flat_noise = [noise.flatten(1, 2) for noise in noises]
   differences = []
   epsilon = 1e-5
   for parameter in learner.actor.parameters():
@@ -123,7 +137,7 @@ def test_each_component_gradient_matches_fixed_noise_finite_difference():
           parameter.copy_(original)
           parameter.view(-1)[i] += sign * epsilon
           _, _, _, components = learner._rollout(
-            repeated, *flat_noise, learner.cfg.horizon, return_components=True
+            starts, *noises, learner.cfg.horizon, return_components=True
           )
           values.append(torch.stack([value.mean() for value in components]))
       with torch.no_grad():
@@ -164,7 +178,8 @@ def test_zero_discount_removes_bootstrap_and_later_rewards():
   assert result["reward_gradient_norm"] > 0
 
 
-def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
+@pytest.mark.parametrize("group", ["belief", "gt"])
+def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path, group):
   from supermimic.runners.eit_training import EITTraining
   from supermimic.scripts.diagnose_eit import diagnose
   from supermimic.scripts.eval_eit import evaluate
@@ -176,7 +191,7 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
   from supermimic.reward_config import TrackingRewardCfg
 
   with physical_runner(
-    tmp_path, "belief", reward=TrackingRewardCfg(action_rate_l2=-1.0)
+    tmp_path, group, reward=TrackingRewardCfg(action_rate_l2=-1.0)
   ) as runner:
     runner.cfg.estimator_inputs = replace(runner.cfg.estimator_inputs, mode="train")
     EITTraining(runner).save(checkpoint)
@@ -184,7 +199,15 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
   saved = torch.load(checkpoint, weights_only=True)
   saved["policy"]["bootstrap_value_cap"] = 0.25
   torch.save(saved, checkpoint)
-  evaluate(checkpoint, motion, steps=2, num_envs=1, seed=76, record_path=recording)
+  evaluate(
+    checkpoint,
+    motion,
+    steps=2,
+    num_envs=1,
+    seed=76,
+    record_path=recording,
+    truth_actor=group == "gt",
+  )
   with torch.compiler.set_stance("force_eager"):
     report = diagnose(
       checkpoint,
@@ -203,6 +226,7 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
     seed=76,
     standard_reward=True,
     record_path=recording,
+    truth_actor=group == "gt",
   )
   # Terminated episodes have a known Monte Carlo return. It must still be
   # excluded from critic errors when the reward definitions differ.
@@ -230,8 +254,7 @@ def test_real_record_runs_training_horizon_gradient_diagnostic(tmp_path):
   assert gradient["samples_per_start"] == 1
   assert gradient["starts"] == 1
   assert gradient["effective_imagined_steps"] == 32
-  assert gradient["actor_state_source"] == "posterior"
+  assert gradient["actor_state_source"] == ("truth" if group == "gt" else "posterior")
   assert gradient["bootstrap_value_cap"] == 0.25
   assert gradient["total_gradient_norm"] > 0
   assert gradient["episode_ids"] == [0]
-  assert len(gradient["process_noise_sha256"]) == 64

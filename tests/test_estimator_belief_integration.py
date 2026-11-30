@@ -100,7 +100,6 @@ def test_no_grad_imagination_does_not_retain_posterior_graphs():
     for _ in range(8):
       obs, reward, termination, _ = env.step(
         torch.zeros(BATCH, 29),
-        process_noise=torch.zeros(BATCH, 70),
         measurement_noise=torch.zeros(BATCH, 64),
       )
       state = env.posterior_provider.state
@@ -218,7 +217,6 @@ def test_invalid_rollout_inputs_leave_frame_and_noise_draws_available_for_retry(
   rng = torch.random.get_rng_state()
   for name, width in (
     ("actions", 29),
-    ("process_noise", 70),
     ("measurement_noise", 64),
   ):
     for invalid in (
@@ -238,12 +236,11 @@ def test_invalid_rollout_inputs_leave_frame_and_noise_draws_available_for_retry(
 def test_mutating_explicit_noise_preserves_samples_and_gradients_on_retry(monkeypatch):
   env, _, _ = setup_env()
   ids = torch.arange(BATCH)
-  base_process, base_sensor = torch.randn(BATCH, 70), torch.randn(BATCH, 64)
+  base_sensor = torch.randn(BATCH, 64)
 
   def rollout(with_retry):
     env.reset(episode_id=ids, time_index=0)
     action = torch.zeros(BATCH, 29, requires_grad=True)
-    process = base_process.clone().requires_grad_()
     sensor = base_sensor.clone().requires_grad_()
     if with_retry:
       with monkeypatch.context() as patch:
@@ -251,26 +248,21 @@ def test_mutating_explicit_noise_preserves_samples_and_gradients_on_retry(monkey
           env, "_prepare_estimator_goals", Mock(side_effect=ValueError("goals"))
         )
         with pytest.raises(ValueError, match="goals"):
-          env.step(action, process_noise=process, measurement_noise=sensor)
-      with pytest.raises(ValueError, match="same differentiable process_noise"):
-        env.step(action, process_noise=process.clone())
+          env.step(action, measurement_noise=sensor)
+      with pytest.raises(ValueError, match="same differentiable measurement_noise"):
+        env.step(action, measurement_noise=sensor.clone())
       with torch.no_grad():
-        process.add_(2)
         sensor.sub_(2)
-      for name, noise in (("process_noise", process), ("measurement_noise", sensor)):
-        with pytest.raises(ValueError, match="same action/noises"):
-          env.step(action, **{name: noise})
+      with pytest.raises(ValueError, match="same action/noises"):
+        env.step(action, measurement_noise=sensor)
       obs, reward, _, _ = env.step(action)
       # A reusable input buffer may also be overwritten after a successful step.
       with torch.no_grad():
-        process.zero_()
         sensor.zero_()
     else:
-      obs, reward, _, _ = env.step(
-        action, process_noise=process, measurement_noise=sensor
-      )
+      obs, reward, _, _ = env.step(action, measurement_noise=sensor)
     objective = reward.sum() + obs["history"][:, -1].square().mean()
-    return objective.detach(), torch.autograd.grad(objective, (action, process, sensor))
+    return objective.detach(), torch.autograd.grad(objective, (action, sensor))
 
   expected, expected_grads = rollout(False)
   actual, actual_grads = rollout(True)
@@ -286,12 +278,7 @@ def test_nonfinite_imagined_results_do_not_poison_retry(monkeypatch):
   provider_state = env.posterior_provider.state
   latent = env.rep_state
   action = torch.zeros(BATCH, 29)
-  process = torch.zeros(BATCH, 70)
   sensor = torch.zeros(BATCH, 64)
-  extreme = process.clone()
-  extreme[:, 0] = torch.finfo(process.dtype).max
-  with pytest.raises(ValueError, match="non-finite"):
-    env.step(action, process_noise=extreme, measurement_noise=sensor)
   with monkeypatch.context() as patch:
     # An invalid reward can accompany an entirely finite state and measurement.
     patch.setattr(
@@ -300,9 +287,9 @@ def test_nonfinite_imagined_results_do_not_poison_retry(monkeypatch):
       Mock(return_value=torch.full((BATCH,), float("nan"))),
     )
     with pytest.raises(ValueError, match="non-finite"):
-      env.step(action, process_noise=process, measurement_noise=sensor)
+      env.step(action, measurement_noise=sensor)
   assert env.posterior_provider.state is provider_state and env.rep_state is latent
-  env.step(action, process_noise=process, measurement_noise=sensor)
+  env.step(action, measurement_noise=sensor)
   assert env.posterior_provider.state.time_index.tolist() == [1] * BATCH
 
 
@@ -315,7 +302,6 @@ def test_two_step_fixed_noise_policy_gradient_and_covariance_sensitivity():
   # Exercise upstream covariance after the prescribed zero-output init stage.
   with torch.no_grad():
     actor.film[-1].weight.normal_(std=0.01)
-  process = torch.randn(2, BATCH, 70)
   measurement = torch.randn(2, BATCH, 64)
 
   def rollout():
@@ -326,9 +312,7 @@ def test_two_step_fixed_noise_policy_gradient_and_covariance_sensitivity():
     )
     rewards = []
     for k in range(2):
-      obs, reward, _, _ = env.step(
-        actor(obs), process_noise=process[k], measurement_noise=measurement[k]
-      )
+      obs, reward, _, _ = env.step(actor(obs), measurement_noise=measurement[k])
       rewards.append(reward)
     return torch.stack(rewards).sum() / BATCH
 
@@ -754,13 +738,11 @@ def test_imagined_only_snapshot_restores_without_fusion_replay_or_rng(
   env.step(torch.zeros(BATCH, 29))
   snapshot = env.snapshot()
   first_obs = env.get_observations().clone()
-  process, measurement = torch.randn(BATCH, 70), torch.randn(BATCH, 64)
+  measurement = torch.randn(BATCH, 64)
 
   def next_step():
     action = torch.full((BATCH, 29), 0.03, requires_grad=True)
-    obs, reward, term, _ = env.step(
-      action, process_noise=process, measurement_noise=measurement
-    )
+    obs, reward, term, _ = env.step(action, measurement_noise=measurement)
     (gradient,) = torch.autograd.grad(
       reward.sum() + obs["task_uncertainty"].sum() * 0.001, action
     )

@@ -47,7 +47,6 @@ policy_updates = 1
 policy_batch_size = 2048
 policy_microbatch_size = 1024
 policy_horizon = 32
-samples = 1
 critic_epochs = 5
 critic_minibatches = 4
 exploration = 0.0

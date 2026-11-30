@@ -170,7 +170,6 @@ else:
         BeliefPolicyLearnerCfg(
           batch_size=args.batch,
           microbatch_size=args.microbatch if args.compare_policy_graph else args.batch,
-          num_samples=1,
           horizon=args.horizon,
           noise=0,
         ),
@@ -181,7 +180,7 @@ else:
       starts = runner.wm_env.prepare_policy_starts(
         frames["episode_id"][ids], frames["time_index"][ids]
       )
-      noises = [x[:, :, 0] for x in policy.draw_noises(starts)]
+      noises = policy.draw_noises(starts)
       runner._dynamics.requires_grad_(False)
       critic.requires_grad_(False)
 
@@ -204,7 +203,6 @@ else:
         initial_actor = deepcopy(actor.state_dict())
         initial_critic = deepcopy(critic.state_dict())
         initial_policy = policy.state_dict()
-        fixed_noises = tuple(noise.unsqueeze(2) for noise in noises)
         for enabled in (False, True):
           policy.clear_actor_graph()
           actor.load_state_dict(initial_actor)
@@ -218,7 +216,7 @@ else:
           # Three complete updates warm up both optimizers; the fourth captures.
           warmups = 4
           for _ in range(warmups):
-            policy.update_from(starts, *fixed_noises)
+            policy.update_from(starts, *noises)
           if enabled and policy.graph_status.get("captures") != 1:
             raise RuntimeError("Benchmark did not reach policy CUDA replay")
           torch.cuda.synchronize()
@@ -228,7 +226,7 @@ else:
           times, profiles = [], []
           for _ in range(args.repeats):
             begin = time.perf_counter()
-            policy.update_from(starts, *fixed_noises)
+            policy.update_from(starts, *noises)
             torch.cuda.synchronize()
             times.append((time.perf_counter() - begin) * 1000)
             profiles.append(policy.last_profile.copy())

@@ -1,7 +1,7 @@
 """Measure full EIT policy updates and fixed-noise derivatives on CPU/CUDA.
 
 Uses a generated 32-frame MuJoCo reference and production-width networks by
- default. Each timing includes stochastic rollout, belief Jacobians, actor
+ default. Each timing includes mean-state rollout, belief Jacobians, actor
  backward, critic bootstrap and five critic epochs with four minibatches. Replay prefix
  reconstruction is separately timed; physical collection is not in update time.
 """
@@ -56,7 +56,7 @@ def main():
   parser.add_argument("--device", default="cpu")
   parser.add_argument("--small-width", action="store_true")
   parser.add_argument("--horizons", type=int, nargs="+", default=[2, 4, 8])
-  parser.add_argument("--samples", type=int, nargs="+", default=[1, 2, 4])
+  parser.add_argument("--samples", type=int, choices=(1,), default=1)
   parser.add_argument("--batch-size", type=int, default=3)
   parser.add_argument("--microbatch-size", type=int, default=2)
   parser.add_argument("--warmup", type=int, default=1)
@@ -65,9 +65,7 @@ def main():
   args = parser.parse_args()
   if (
     min(
-      args.horizons
-      + args.samples
-      + [args.batch_size, args.microbatch_size, args.warmup, args.repeats]
+      args.horizons + [args.batch_size, args.microbatch_size, args.warmup, args.repeats]
     )
     < 1
   ):
@@ -150,15 +148,15 @@ def main():
       sync()
       cache_read_seconds = time.perf_counter() - begin
 
-      # Full production derivative, with fixed process and measurement noises.
-      numeric_cfg = replace(base_cfg, num_samples=1, horizon=2)
+      # Full production derivative, with fixed measurement noise.
+      numeric_cfg = replace(base_cfg, horizon=2)
       policy = learner(numeric_cfg)
       one = starts.index(torch.tensor([0], device=args.device))
-      process, measurement = (noise[:, :, 0] for noise in policy.draw_noises(one))
+      (measurement,) = policy.draw_noises(one)
       runner._dynamics.requires_grad_(False)
       critic.requires_grad_(False)
       parameter = actor.decoder[-1].bias
-      result = policy._rollout_result(one, process, measurement, 2)
+      result = policy._rollout_result(one, measurement, 2)
       value = result.returns
       assert result.final_state is not None
       gradient, film_gradient, covariance_gradient = torch.autograd.grad(
@@ -178,7 +176,7 @@ def main():
       for sign in (1, -1):
         with torch.no_grad():
           parameter.copy_(original + sign * epsilon * direction)
-        value = policy._rollout_result(one, process, measurement, 2).returns
+        value = policy._rollout_result(one, measurement, 2).returns
         values.append(value.detach().sum())
       with torch.no_grad():
         parameter.copy_(original)
@@ -209,11 +207,11 @@ def main():
         covariance_gradient,
       )
 
-      # Compare all accumulated actor gradients with the same K samples.
-      compare_cfg = replace(base_cfg, horizon=2, num_samples=2)
+      # Compare all accumulated actor gradients with the same starts and measurements.
+      compare_cfg = replace(base_cfg, horizon=2)
       records = []
       fixed_noises = learner(compare_cfg).draw_noises(starts)
-      for micro in (1, len(starts) * 2):
+      for micro in (1, len(starts)):
         policy = learner(replace(compare_cfg, microbatch_size=micro))
         logs = policy.update_from(starts, *fixed_noises)
         records.append(
@@ -233,55 +231,51 @@ def main():
       del records, fixed_noises
       reports = []
       for horizon in args.horizons:
-        for samples in args.samples:
-          policy = learner(replace(base_cfg, horizon=horizon, num_samples=samples))
-          noises = policy.draw_noises(starts)
-          for _ in range(args.warmup):
-            policy.update_from(starts, *noises)
-          gc.collect()
+        policy = learner(replace(base_cfg, horizon=horizon))
+        noises = policy.draw_noises(starts)
+        for _ in range(args.warmup):
+          policy.update_from(starts, *noises)
+        gc.collect()
+        sync()
+        if cuda:
+          torch.cuda.reset_peak_memory_stats(args.device)
+        elapsed, retained = [], []
+        for _ in range(args.repeats):
           sync()
-          if cuda:
-            torch.cuda.reset_peak_memory_stats(args.device)
-          elapsed, retained = [], []
-          for _ in range(args.repeats):
-            sync()
-            begin = time.perf_counter()
-            logs = policy.update_from(starts, *noises)
-            sync()
-            elapsed.append(time.perf_counter() - begin)
-            assert all(
-              torch.isfinite(v).all()
-              for k, v in logs.items()
-              if k != "Policy/explained_variance"
-            )
-            assert runner.imagined_posterior_provider.state is None
-            assert (
-              int(logs["Policy/valid_steps"]) == args.batch_size * samples * horizon
-            )
-            retained.append(torch.cuda.memory_allocated(args.device) if cuda else 0)
-          if cuda:
-            assert max(retained) - min(retained) < 2 * 1024**2, retained
-          reports.append(
-            {
-              "horizon": horizon,
-              "samples": samples,
-              "batch_size": args.batch_size,
-              "microbatch_size": args.microbatch_size,
-              "last_microbatch": (args.batch_size * samples - 1) % args.microbatch_size
-              + 1,
-              "seconds": elapsed,
-              "mean_seconds": sum(elapsed) / len(elapsed),
-              "peak_allocated_bytes": torch.cuda.max_memory_allocated(args.device)
-              if cuda
-              else None,
-              "retained_allocated_bytes": retained if cuda else None,
-              "metrics": policy_metrics_for_json(logs),
-            }
+          begin = time.perf_counter()
+          logs = policy.update_from(starts, *noises)
+          sync()
+          elapsed.append(time.perf_counter() - begin)
+          assert all(
+            torch.isfinite(v).all()
+            for k, v in logs.items()
+            if k != "Policy/explained_variance"
           )
-          print(
-            f"EIT_SCALE_CASE H={horizon} K={samples} seconds={reports[-1]['mean_seconds']:.4f}",
-            flush=True,
-          )
+          assert runner.imagined_posterior_provider.state is None
+          assert int(logs["Policy/valid_steps"]) == args.batch_size * horizon
+          retained.append(torch.cuda.memory_allocated(args.device) if cuda else 0)
+        if cuda:
+          assert max(retained) - min(retained) < 2 * 1024**2, retained
+        reports.append(
+          {
+            "horizon": horizon,
+            "samples": 1,
+            "batch_size": args.batch_size,
+            "microbatch_size": args.microbatch_size,
+            "last_microbatch": (args.batch_size - 1) % args.microbatch_size + 1,
+            "seconds": elapsed,
+            "mean_seconds": sum(elapsed) / len(elapsed),
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(args.device)
+            if cuda
+            else None,
+            "retained_allocated_bytes": retained if cuda else None,
+            "metrics": policy_metrics_for_json(logs),
+          }
+        )
+        print(
+          f"EIT_SCALE_CASE H={horizon} seconds={reports[-1]['mean_seconds']:.4f}",
+          flush=True,
+        )
       assert runner._dynamics.model_version == model_before
       assert all(p.grad is None for p in runner._dynamics.parameters())
     finally:
@@ -307,7 +301,7 @@ def main():
     },
     "warmup": args.warmup,
     "repeats": args.repeats,
-    "scope": "Fixed model C policy: stochastic rollout, full belief filter, RPV critic, actor backward and five critic epochs with four minibatches; excludes collection and prefix replay",
+    "scope": "Fixed model C policy: mean-state rollout, full belief filter, RPV critic, actor backward and five critic epochs with four minibatches; excludes collection and prefix replay",
     "model_unchanged": True,
     "posterior_cache_read_seconds": cache_read_seconds,
     "numerical": numerical,
