@@ -70,7 +70,7 @@ class _ReplayRound:
   episode_lengths: dict[int, int]
 
   def window_starts(
-    self, window_frames: int, *episode_groups
+    self, window_frames: int, *episode_groups, start_mask: torch.Tensor | None = None
   ) -> tuple[torch.Tensor, ...]:
     """Enumerate each group's starts in environment then chronological order."""
     if self.slots.numel() < window_frames:
@@ -78,6 +78,8 @@ class _ReplayRound:
     complete = self.successors
     if window_frames > 2:
       complete = complete.unfold(1, window_frames - 1, 1).all(-1)
+    if start_mask is not None:
+      complete = complete & start_mask[:, : complete.shape[1]]
     rows, ages = complete.nonzero(as_tuple=True)
     starts = torch.stack((rows, self.slots[ages]), dim=1)
     episodes = self.episodes[rows, ages]
@@ -538,18 +540,62 @@ class ReplayBuffer:
       & ~done
     )
 
-  def model_window_starts(self, episode_ids, window_frames: int) -> torch.Tensor:
+  def _cov_history_start_mask(self, index: _ReplayRound) -> torch.Tensor:
+    """Which chronological slots can reconstruct the actor's history at this round?"""
+    cache = self.posterior_cache
+    if cache is None:
+      raise ValueError("Covariance history requires a posterior replay cache")
+    times = self._storage["time_index"][:, index.slots]
+    valid = times >= 0
+    prefix = cache.history_length - 1
+    if not prefix:
+      return valid
+
+    # Prepend the retained predecessor edges from the small eviction cache.
+    first = self.insert_count - self.num_transitions
+    seq = torch.arange(first - prefix, first, device=self.device)
+    slots = seq % prefix
+    available = (seq >= 0) & (cache.boundary_sequences[slots] == seq)
+    boundary_times = torch.cat(
+      (cache.boundary["time_index"][:, slots], times[:, :1]), 1
+    )
+    episodes = torch.cat(
+      (cache.boundary["episode_id"][:, slots], index.episodes[:, :1]), 1
+    )
+    boundary_edges = (
+      available
+      & (episodes[:, 1:] == episodes[:, :-1])
+      & (boundary_times[:, 1:] == boundary_times[:, :-1] + 1)
+    )
+    edges = torch.cat((boundary_edges, index.successors), 1)
+    # Check each lag over all starts together. Before time zero the actor repeats
+    # the episode's first frame, so those edges are unnecessary.
+    for lag in range(1, prefix + 1):
+      valid &= (times < lag) | edges[:, prefix - lag : prefix - lag + times.shape[1]]
+    return valid
+
+  def model_window_starts(
+    self, episode_ids, window_frames: int, *, with_cov_history=False
+  ) -> torch.Tensor:
     """Enumerate (environment, physical slot) for each complete, consecutive window."""
     if type(window_frames) is not int or window_frames < 2:
       raise ValueError("A model window needs at least two frames")
     if self.num_transitions < window_frames:
       return torch.empty((0, 2), device=self.device, dtype=torch.long)
-    return self._sealed_round().window_starts(window_frames, episode_ids)[0]
+    index = self._sealed_round()
+    mask = self._cov_history_start_mask(index) if with_cov_history else None
+    return index.window_starts(window_frames, episode_ids, start_mask=mask)[0]
 
   def model_fit_starts(
-    self, train_ids, valid_ids, window_frames: int, *, cov_horizons=None
+    self,
+    train_ids,
+    valid_ids,
+    window_frames: int,
+    *,
+    cov_horizons=None,
+    with_cov_history=False,
   ) -> tuple[torch.Tensor, ...]:
-    """Enumerate each frame width once, splitting its starts by episode group."""
+    """Split mean and covariance starts by episode, sharing equivalent enumerations."""
     if type(window_frames) is not int or window_frames < 2:
       raise ValueError("A model window needs at least two frames")
     if self.num_transitions < 2:
@@ -559,14 +605,18 @@ class ReplayBuffer:
     train_frames, valid_frames = (
       (2, 2) if cov_horizons is None else (h + 1 for h in cov_horizons)
     )
+    mean = index.window_starts(window_frames, train_ids, valid_ids)
+    mask = self._cov_history_start_mask(index) if with_cov_history else None
     starts = {
-      width: index.window_starts(width, train_ids, valid_ids)
-      for width in dict.fromkeys((window_frames, train_frames, valid_frames))
+      width: mean
+      if mask is None and width == window_frames
+      else index.window_starts(width, train_ids, valid_ids, start_mask=mask)
+      for width in dict.fromkeys((train_frames, valid_frames))
     }
     train, valid = starts[train_frames][0], starts[valid_frames][1]
     if cov_horizons is not None:
       train, valid = self._posterior_anchors(train), self._posterior_anchors(valid)
-    return *starts[window_frames], train, valid
+    return *mean, train, valid
 
   def model_windows(
     self, starts: torch.Tensor, window_frames: int, *, with_cov_history=False
@@ -598,9 +648,13 @@ class ReplayBuffer:
     )
     return history.unfold(1, cache.history_length, 1).transpose(-1, -2)
 
-  def covariance_window_starts(self, episode_ids, horizon):
+  def covariance_window_starts(self, episode_ids, horizon, *, with_cov_history=False):
     """Consecutive windows on sealed replay, anchored at an actual cached posterior."""
-    return self._posterior_anchors(self.model_window_starts(episode_ids, horizon + 1))
+    return self._posterior_anchors(
+      self.model_window_starts(
+        episode_ids, horizon + 1, with_cov_history=with_cov_history
+      )
+    )
 
   def _posterior_anchors(self, starts):
     cache = self.posterior_cache

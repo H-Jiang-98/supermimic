@@ -287,9 +287,14 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       if episode % training.cfg.validation_stride
     ]
     length = learner.mean_cfg.window_frames
-    candidates = replay.model_window_starts(train_ids, length)
+    cfg = training.cfg
+    candidates, _, cov_starts, _ = learner.fit_starts(
+      replay, train_ids, [], cfg if cfg.lambda_nll is not None else None
+    )
     if not len(candidates):
       raise ValueError("Live resume reference has no complete training window")
+    if not len(cov_starts):
+      raise ValueError("Live resume reference has no valid covariance starts")
     windows = replay.model_windows(
       candidates[
         torch.arange(learner.mean_cfg.batch_size, device=candidates.device)
@@ -297,10 +302,9 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       ],
       length,
     ).select("state", "action", "sim_ctx")
-    cfg = training.cfg
     with_history = learner.dynamics.process_noise_config.use_prio_history_for_cov
     if cfg.lambda_nll is None:
-      selected = replay.model_window_starts(train_ids, 2)[: learner.cov_cfg.batch_size]
+      selected = cov_starts[: learner.cov_cfg.batch_size]
       fixed_cov = {
         "covariance_pairs": dict(
           replay.model_windows(selected, 2, with_cov_history=with_history).items()
@@ -308,19 +312,12 @@ def build_live_reference(training, checkpoint: Path, state: dict):
       }
     else:
       # Fix exactly one sweep update, with the same window/transition budget.
-      if cfg.lambda_nll > 0:
-        candidates = replay.covariance_window_starts(train_ids, cfg.cov_horizon)
-        count = cfg.cov_num_windows
-      else:
-        candidates = replay.model_window_starts(train_ids, 2)
-        count = cfg.cov_num_windows * cfg.cov_horizon
-      if not len(candidates):
-        raise ValueError("Live resume reference has no valid covariance starts")
-      selected = candidates[
-        torch.arange(count, device=candidates.device) % len(candidates)
+      windowed = cfg.lambda_nll > 0
+      count = cfg.cov_num_windows if windowed else cfg.cov_num_windows * cfg.cov_horizon
+      selected = cov_starts[
+        torch.arange(count, device=cov_starts.device) % len(cov_starts)
       ]
       # Keep fixed evidence on CPU; unpack only one device microbatch at a time.
-      windowed = cfg.lambda_nll > 0
       width = cfg.cov_microbatch_size if windowed else learner.cov_cfg.batch_size
       frame_chunks, means, factors = [], [], []
       for chunk in selected.split(width):

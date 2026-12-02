@@ -270,6 +270,8 @@ def plan(config: dict, base: Path):
     cov_grad, policy_grad = (training.get(k, True) for k in JACOBIAN_GRAD_OPTIONS)
     if any(k in training for k in JACOBIAN_GRAD_OPTIONS):
       suffix += f"-covjac-{'on' if cov_grad else 'off'}-policyjac-{'on' if policy_grad else 'off'}"
+    if training.get("use_prio_history_for_cov"):
+      suffix += "-prio-history"
     gpus = _indices(method["gpus"], f"methods.{group}.gpus")
     seeds = _indices(method["seeds"], f"methods.{group}.seeds")
     for i, seed in enumerate(seeds):

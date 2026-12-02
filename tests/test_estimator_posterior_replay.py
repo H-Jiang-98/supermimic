@@ -71,6 +71,51 @@ def replay_fixture(size, stride, history, *, store_compact_cov=True):
   return replay
 
 
+def test_covariance_starts_require_complete_history_across_gaps_and_wraparound():
+  replay = replay_fixture(6, 2, 5, store_compact_cov=False)
+  cache = replay.posterior_cache
+  b = belief()
+  # Both splits have gaps at different times. Row 2 starts new episodes.
+  for seq, time in enumerate([0, 1, 5, 6, 7, 8, 9, 10, 11, 12]):
+    frame = replay._storage[:, 0].clone().zero_()
+    frame["state"] = b.mean.to_full()
+    frame["episode_id"] = torch.tensor([0, 1, 2 + 3 * (seq // 4)])
+    frame["time_index"] = torch.tensor([time, seq if seq < 4 else seq + 2, seq % 4])
+    frame["actor_obs"][:, 0] = seq + 1
+    replay.insert(frame, posterior=cache.capture(replay, b, 0))
+    groups = ([0], [1, 2, 5, 8])
+    for horizons in (None, (2, 1)):
+      means_and_covs = replay.model_fit_starts(
+        *groups, 2, cov_horizons=horizons, with_cov_history=True
+      )
+      for i, ids in enumerate(groups):
+        all_pairs = replay.model_window_starts(ids, 2)
+        assert torch.equal(means_and_covs[i], all_pairs)
+        candidates = (
+          all_pairs
+          if horizons is None
+          else replay.covariance_window_starts(ids, horizons[i])
+        )
+        rows, slots = candidates.unbind(1)
+        t = replay._storage["time_index"][rows, slots]
+        missing = ((rows == 0) & (t >= 5) & (t < 9)) | (
+          (rows == 1) & (t >= 6) & (t < 10)
+        )
+        expected = candidates[~missing]
+        assert torch.equal(means_and_covs[2 + i], expected)
+        direct = (
+          replay.model_window_starts(ids, 2, with_cov_history=True)
+          if horizons is None
+          else replay.covariance_window_starts(ids, horizons[i], with_cov_history=True)
+        )
+        assert torch.equal(direct, expected)
+        if len(expected):
+          gathered = replay.model_windows(expected, 2, with_cov_history=True)
+          torch.testing.assert_close(
+            gathered["cov_history"][:, 0], cache.history(replay, *expected.unbind(1))
+          )
+
+
 def test_compact_cache_validates_calibration_at_enable_and_owns_its_offsets():
   replay = replay_fixture(4, 1, 1, store_compact_cov=False)
   old = replay.posterior_cache

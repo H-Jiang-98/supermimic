@@ -171,6 +171,24 @@ def test_posterior_storage_flag_reaches_worker(config, tmp_path, compact):
   assert all(flag in cmd for jobs in training.values() for cmd in jobs)
 
 
+def test_history_cov_separates_training_output_and_run_name(config, tmp_path):
+  def identities():
+    _, _, (_, training) = plan(config, tmp_path)
+    return [
+      (Path(cmd[cmd.index("--output") + 1]), cmd[cmd.index("--run-name") + 1])
+      for jobs in training.values()
+      for cmd in jobs
+    ]
+
+  baseline = identities()
+  config["training"]["use_prio_history_for_cov"] = False
+  assert identities() == baseline
+  config["training"]["use_prio_history_for_cov"] = True
+  for (path, name), (old_path, old_name) in zip(identities(), baseline, strict=True):
+    assert path == old_path.with_name(old_path.name + "-prio-history")
+    assert name == old_name.replace("-seed", "-prio-history-seed")
+
+
 def test_duplicate_implicit_and_explicit_jacobian_defaults(config, tmp_path):
   config["training"]["policy_version"] = "v8"
   base = dict(config["methods"]["belief"], lambda_NLL=1)

@@ -226,7 +226,11 @@ class TwoStageWorldModelLearner:
       else None
     )
     return replay.model_fit_starts(
-      train_ids, valid_ids, self.mean_cfg.window_frames, cov_horizons=horizons
+      train_ids,
+      valid_ids,
+      self.mean_cfg.window_frames,
+      cov_horizons=horizons,
+      with_cov_history=self.dynamics.use_prio_history_for_cov,
     )
 
   def fit(
