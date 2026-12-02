@@ -15,7 +15,7 @@ from supermimic.utils.lie_state import MIN_HEADING_HORIZONTAL_SQUARED, LieState
 from supermimic.validation.config import atomic_json
 from supermimic.validation.metrics import posterior_values_kernel
 from supermimic.validation.nominal import Scenario, read_episode
-from supermimic.validation.nominal_plots import figure, finish, frequency_inset
+from supermimic.validation.nominal_plots import error_scale, figure, finish, frequency_ticks
 from supermimic.validation.nominal_posterior import FIELDS, posterior_sample
 from supermimic.validation.nominal_posterior_report import (
   COMPONENTS,
@@ -478,6 +478,14 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
         else "Heading frequency (Hz)",
       )
 
+      frequency_ticks(ax, hz)
+    elif x == "age":
+      ax.set_xlim(left=0)
+    if not y.startswith("coverage"):
+      # draw() may overlay predicted sigma on a previously drawn error curve.
+      ax.set_yscale("linear")
+      error_scale(ax)
+
   for name, components in (("observable", COMP[:6]), ("xy-yaw", COMP[6:])):
     fig = figure((3.2 * len(components), 8))
     for component, axes in zip(
@@ -499,8 +507,6 @@ def plot_reports(out, base, calibration, summary, packets, events, ages):
         f"{component} RMSE / mean σ ({used[0]['unit']})",
         dashed=True,
       )
-      if name == "xy-yaw":
-        frequency_inset(axes[0], used, modes, [("rmse", "-o"), ("mean_sigma", "--.")])
       for ax, key, target in zip(
         axes[1:], ("coverage1_pct", "coverage2_pct"), (68.27, 95.45), strict=True
       ):

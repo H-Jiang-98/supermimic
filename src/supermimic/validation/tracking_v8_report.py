@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from supermimic.validation.config import atomic_json
-from supermimic.validation.nominal_plots import axes_style, figure, finish, frequency_inset
+from supermimic.validation.nominal_plots import axes_style, error_scale, figure, finish, frequency_ticks
 from supermimic.validation.nominal_report import (
   bootstrap_weights,
   estimates,
@@ -174,8 +174,9 @@ def plot_frequency_tracking(folder, rows, freqs, modes, *, planar=False):
       xlabel="Localization frequency (Hz)" if planar else "Heading frequency (Hz)",
     )
     axes_style(ax, "y")
-    if k == "root_position_cm_mean":
-      frequency_inset(ax, rows, modes, [(k, "-o")])
+    frequency_ticks(ax, freqs, linscale=0.14)
+    if k not in ("cr_pct", "sr_pct"):
+      error_scale(ax)
   handles, labels = fig.axes[0].get_legend_handles_labels()
   fig.legend(
     handles, labels, loc="outside upper center", ncols=len(labels), frameon=False
